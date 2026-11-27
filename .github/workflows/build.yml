@@ -186,6 +186,14 @@ jobs:
               drivers/kernelsu/infra/file_wrapper.c
           fi
 
+          # fsnotify_ops.handle_inode_event() only exists since 5.2; older
+          # kernels have a single handle_event() hook.
+          if ! grep -qs 'handle_inode_event' "$KERNEL/include/linux/fsnotify_backend.h"; then
+            echo "kernel fsnotify has no handle_inode_event, backporting pkg_observer.c"
+            python3 "$GITHUB_WORKSPACE/.github/compat/backport_pkg_observer.py" \
+              drivers/kernelsu/manager/pkg_observer.c
+          fi
+
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
