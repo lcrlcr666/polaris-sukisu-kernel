@@ -194,6 +194,15 @@ jobs:
               drivers/kernelsu/manager/pkg_observer.c
           fi
 
+          # Pre-5.11 kernel backports: task_work_add TWA_RESUME (5.7),
+          # clocksource.vdso_clock_mode (5.4), seccomp.filter_count (5.11).
+          # The script inserts compile-time version guards, so it is safe on
+          # any kernel; gate on the newest dependency to skip it when unused.
+          if ! grep -qs 'filter_count' "$KERNEL/include/linux/seccomp.h"; then
+            echo "pre-5.11 kernel, applying misc backports"
+            python3 "$GITHUB_WORKSPACE/.github/compat/backport_misc.py"
+          fi
+
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
