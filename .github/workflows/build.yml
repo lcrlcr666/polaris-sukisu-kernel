@@ -107,6 +107,7 @@ jobs:
         run: |
           set -e
           cd kernel
+          KERNEL=.
           KSU="$GITHUB_WORKSPACE/sukisu"
 
           rm -rf drivers/kernelsu
@@ -158,6 +159,31 @@ jobs:
             grep -rl 'strncpy_from_kernel_nofault' drivers/kernelsu | while read -r f; do
               sed -i 's/\bstrncpy_from_kernel_nofault\b/strncpy_from_unsafe/g' "$f"
             done
+          fi
+
+          # 4.19 has no include/uapi/linux/mount.h; the MS_* flags it wants
+          # live in uapi/linux/fs.h, already pulled in via linux/fs.h.
+          if [ ! -f "$KERNEL/include/uapi/linux/mount.h" ]; then
+            echo "kernel has no uapi/linux/mount.h, dropping include"
+            sed -i '/^#include <uapi\/linux\/mount\.h>$/d' drivers/kernelsu/infra/su_mount_ns.c
+          fi
+
+          # The seccomp action cache (SECCOMP_ARCH_NATIVE_NR) is only visible
+          # since the 5.11 asm/seccomp.h refactor; make the helpers no-ops
+          # on kernels that have no cache to poke.
+          if ! grep -qs 'SECCOMP_ARCH_NATIVE_NR' "$KERNEL/arch/arm64/include/asm/seccomp.h"; then
+            echo "kernel has no seccomp action cache, stubbing seccomp_cache.c"
+            cp "$GITHUB_WORKSPACE/.github/compat/seccomp_cache_stub.c" \
+              drivers/kernelsu/infra/seccomp_cache.c
+          fi
+
+          # file_wrapper.c uses f_op->iopoll (5.1+) and f_op->remap_file_range
+          # (5.5+). On older kernels guard them out and fall back to the
+          # clone_file_range/dedupe_file_range pair.
+          if ! grep -qs 'remap_file_range' "$KERNEL/include/linux/fs.h"; then
+            echo "kernel file_operations lacks remap_file_range, backporting file_wrapper.c"
+            python3 "$GITHUB_WORKSPACE/.github/compat/backport_file_wrapper.py" \
+              drivers/kernelsu/infra/file_wrapper.c
           fi
 
           grep -q 'kernelsu' drivers/Makefile || \
