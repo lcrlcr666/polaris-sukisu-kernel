@@ -249,7 +249,11 @@ jobs:
           cd kernel
           export ARCH=arm64 SUBARCH=arm64
           # Build just the driver so SukiSU API mismatches surface in minutes
-          # instead of at the end of a full kernel build.
+          # instead of at the end of a full kernel build. SELinux first: its
+          # generated headers (flask.h, av_permissions.h) are needed by the
+          # SukiSU sources that include selinux headers.
+          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN \
+            security/selinux/ 2>&1 | tail -5
           make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN \
             drivers/kernelsu/ 2>&1 | tail -80
 
