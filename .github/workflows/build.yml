@@ -140,24 +140,41 @@ jobs:
                 "arch/arm64/configs/$frag" || true
             fi
           done
-          # SukiSU Kconfig: "depends on KPROBES && EXT4_FS" - the stock tree
-          # ships CONFIG_KPROBES=n, so enable it explicitly.
-          ./scripts/config --file out/.config \
-            -e KPROBES \
-            -e KPROBE_EVENTS \
-            -e EXT4_FS \
-            -e KSU \
-            -e KALLSYMS \
-            -e KALLSYMS_ALL \
-            -e OVERLAY_FS \
-            -d MODULE_SIG
+          # SukiSU Kconfig: "depends on KPROBES && EXT4_FS"
+          # KPROBES itself depends on MODULES && HAVE_KPROBES (both satisfied
+          # here), but merge_config.sh leaves "# CONFIG_KPROBES is not set"
+          # in out/.config, so the overrides must come after the fragments.
+          FORCE_CFG="KPROBES KPROBE_EVENTS EXT4_FS KSU KALLSYMS KALLSYMS_ALL OVERLAY_FS"
 
+          apply_force() {
+            for opt in $FORCE_CFG; do
+              ./scripts/config --file out/.config -e "$opt"
+            done
+            ./scripts/config --file out/.config -d MODULE_SIG
+          }
+
+          apply_force
           make O=out ARCH=arm64 olddefconfig
 
+          # If olddefconfig still considers KSU unresolvable, force once more
+          # and only regenerate headers (no dependency recomputation).
+          if ! grep -q '^CONFIG_KSU=y' out/.config; then
+            echo "::warning::CONFIG_KSU dropped by olddefconfig, forcing again"
+            apply_force
+            make O=out ARCH=arm64 syncconfig || true
+          fi
+
+          echo "=== debug: Kconfig injection ==="
+          grep -n 'kernelsu' drivers/Kconfig drivers/Makefile || true
+          ls -l drivers/kernelsu/Kconfig || true
+          echo "=== debug: kconfig knows KSU? ==="
+          make O=out ARCH=arm64 listnewconfig 2>&1 | grep -i -E 'ksu|kprobe' || echo "(no KSU/KPROBE in listnewconfig)"
+
           echo "=== relevant config ==="
-          grep -E '^CONFIG_(KSU|KPROBES|EXT4_FS|KALLSYMS|OVERLAY_FS|MODULE_SIG)\b|^# CONFIG_(KPROBES|MODULE_SIG|KSU) ' out/.config || true
+          grep -E '^CONFIG_(KSU|KPROBES|KPROBE_EVENTS|EXT4_FS|KALLSYMS|KALLSYMS_ALL|OVERLAY_FS|MODULES)=|^# CONFIG_(KPROBES|KSU|MODULES) ' out/.config || true
 
           grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
+          grep -q '^CONFIG_KPROBES=y' out/.config || { echo "::error::CONFIG_KPROBES not enabled"; exit 1; }
 
       - name: Build kernel image
         run: |
