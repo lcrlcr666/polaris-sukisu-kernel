@@ -205,12 +205,19 @@ jobs:
 
           # Pre-5.0 kernels have no struct selinux_policy / policy_mutex:
           # rules.c mutates the live policydb under selinux_state.ss locks,
-          # and selinux_hide degrades to stubs.
+          # sepolicy.c is replaced with the last flex_array-era implementation
+          # (KernelSU v0.9.5), and selinux_hide degrades to stubs.
           if ! grep -qs 'policy_mutex' "$KERNEL/security/selinux/include/security.h"; then
             echo "kernel selinux has no selinux_policy, backporting rules/sepolicy"
             python3 "$GITHUB_WORKSPACE/.github/compat/backport_selinux.py"
+            cp "$GITHUB_WORKSPACE/.github/compat/sepolicy_419.c" \
+              drivers/kernelsu/selinux/sepolicy.c
             cp "$GITHUB_WORKSPACE/.github/compat/selinux_hide_stub.c" \
               drivers/kernelsu/feature/selinux_hide.c
+            # tasklist_lock needs linux/sched/tasklist.h on 4.19
+            grep -q 'sched/tasklist.h' drivers/kernelsu/supercall/dispatch.c || \
+              sed -i '0,/^#include /s//#include <linux\/sched\/tasklist.h>\n#include /' \
+                drivers/kernelsu/supercall/dispatch.c
           fi
 
           # copy_{from,to}_user_nofault exist only since 5.8. The call sites

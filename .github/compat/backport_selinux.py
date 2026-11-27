@@ -222,15 +222,6 @@ edit("drivers/kernelsu/selinux/rules.c", [
     ("handle commit", commit_handle_old, commit_handle_new),
 ])
 
-# ---------------- sepolicy.c ----------------
-# ksu_destroy_sepolicy / ksu_dup_sepolicy are the last two functions and the
-# only ones touching struct selinux_policy members.
-s = io.open("drivers/kernelsu/selinux/sepolicy.c", encoding="utf-8").read()
-anchor = "void ksu_destroy_sepolicy(struct selinux_policy *pol)"
-assert anchor in s, "sepolicy destroy anchor drifted"
-assert s.count(anchor) == 1
-s = s.replace(anchor, GUARD + "\n" + anchor, 1)
-s = s.rstrip("\n") + "\n#endif /* >= 5.0: struct selinux_policy */\n"
-io.open("drivers/kernelsu/selinux/sepolicy.c", "w", encoding="utf-8", newline="\n").write(s)
-print("drivers/kernelsu/selinux/sepolicy.c patched")
+# sepolicy.c is replaced wholesale by .github/compat/sepolicy_419.c
+# (KernelSU v0.9.5's implementation, the last with flex_array-era support).
 print("selinux backports applied")
