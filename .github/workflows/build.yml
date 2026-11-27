@@ -214,9 +214,9 @@ jobs:
               drivers/kernelsu/selinux/sepolicy.c
             cp "$GITHUB_WORKSPACE/.github/compat/selinux_hide_stub.c" \
               drivers/kernelsu/feature/selinux_hide.c
-            # tasklist_lock needs linux/sched/tasklist.h on 4.19
-            grep -q 'sched/tasklist.h' drivers/kernelsu/supercall/dispatch.c || \
-              sed -i '0,/^#include /s//#include <linux\/sched\/tasklist.h>\n#include /' \
+            # tasklist_lock is declared in linux/sched/task.h on 4.19
+            grep -q 'sched/task\.h' drivers/kernelsu/supercall/dispatch.c || \
+              sed -i '0,/^#include /s//#include <linux\/sched\/task.h>\n#include /' \
                 drivers/kernelsu/supercall/dispatch.c
           fi
 
