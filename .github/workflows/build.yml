@@ -23,6 +23,14 @@ on:
         description: Base defconfig
         required: false
         default: vendor/sdm845-perf_defconfig
+      techpack_repo:
+        description: techpack source repository (provides techpack/mi845)
+        required: false
+        default: https://github.com/duckyduckG/kernel_techpack_mi845_419.git
+      techpack_branch:
+        description: techpack branch
+        required: false
+        default: main
 
 jobs:
   build:
@@ -55,6 +63,22 @@ jobs:
           cd kernel
           echo "KERNEL_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           head -5 Makefile
+
+      - name: Clone techpack source (techpack/mi845)
+        run: |
+          set -e
+          git clone --depth=1 -b "${{ inputs.techpack_branch }}" \
+            "${{ inputs.techpack_repo }}" techpack_src || \
+          git clone "${{ inputs.techpack_repo }}" techpack_src
+          cd techpack_src
+          echo "TECHPACK_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          test -f Kconfig || { echo "::error::techpack Kconfig missing"; exit 1; }
+
+          rm -rf ../kernel/techpack/mi845
+          mkdir -p ../kernel/techpack/mi845
+          cp -a . ../kernel/techpack/mi845/
+          echo "--- techpack/mi845 ---"
+          ls ../kernel/techpack/mi845 | head
 
       - name: Verify polaris support present
         run: |
