@@ -133,18 +133,32 @@ jobs:
 
           make O=out ARCH=arm64 "${{ inputs.make_defconfig }}"
 
+          # Concatenate device fragments and feed them through the kconfig
+          # machinery so they are layered ON TOP of the defconfig.
+          # (scripts/kconfig/merge_config.sh replaces the base config here,
+          # which silently dropped CONFIG_MODULES and therefore KPROBES.)
+          FRAGS=""
           for frag in vendor/xiaomi/sdm845-common.config vendor/xiaomi/polaris.config; do
             if [ -f "arch/arm64/configs/$frag" ]; then
-              echo "applying fragment: $frag"
-              scripts/kconfig/merge_config.sh -O out -m \
-                "arch/arm64/configs/$frag" || true
+              echo "caching fragment: $frag"
+              FRAGS="$FRAGS arch/arm64/configs/$frag"
             fi
           done
+
+          if [ -n "$FRAGS" ]; then
+            cat $FRAGS > /tmp/polaris_frag.config
+            scripts/kconfig/merge_config.sh -O out -m \
+              out/.config /tmp/polaris_frag.config
+            echo "fragments merged on top of defconfig"
+          fi
+
+          echo "=== after fragments ==="
+          grep -E '^CONFIG_(MODULES|KPROBES|ARCH_SDM845|MACH_XIAOMI)\b|^# CONFIG_(MODULES|KPROBES) ' out/.config || true
+
           # SukiSU Kconfig: "depends on KPROBES && EXT4_FS"
-          # KPROBES itself depends on MODULES && HAVE_KPROBES (both satisfied
-          # here), but merge_config.sh leaves "# CONFIG_KPROBES is not set"
-          # in out/.config, so the overrides must come after the fragments.
-          FORCE_CFG="KPROBES KPROBE_EVENTS EXT4_FS KSU KALLSYMS KALLSYMS_ALL OVERLAY_FS"
+          #   KPROBES depends on MODULES && HAVE_KPROBES
+          # Force the whole chain, then resolve dependencies.
+          FORCE_CFG="ARCH_SDM845 MACH_XIAOMI MACH_XIAOMI_SDM845 MACH_XIAOMI_D5X MODULES KPROBES KPROBE_EVENTS EXT4_FS KSU KALLSYMS KALLSYMS_ALL OVERLAY_FS"
 
           apply_force() {
             for opt in $FORCE_CFG; do
@@ -153,8 +167,14 @@ jobs:
             ./scripts/config --file out/.config -d MODULE_SIG
           }
 
+          echo "=== before olddefconfig ==="
+          grep -E '^CONFIG_(MODULES|KPROBES|KSU)=|^# CONFIG_(MODULES|KPROBES|KSU) ' out/.config || true
+
           apply_force
           make O=out ARCH=arm64 olddefconfig
+
+          echo "=== after olddefconfig ==="
+          grep -E '^CONFIG_(MODULES|KPROBES|KSU)=|^# CONFIG_(MODULES|KPROBES|KSU) ' out/.config || true
 
           # If olddefconfig still considers KSU unresolvable, force once more
           # and only regenerate headers (no dependency recomputation).
