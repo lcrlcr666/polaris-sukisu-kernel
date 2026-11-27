@@ -203,6 +203,29 @@ jobs:
             python3 "$GITHUB_WORKSPACE/.github/compat/backport_misc.py"
           fi
 
+          # Pre-5.0 kernels have no struct selinux_policy / policy_mutex:
+          # rules.c mutates the live policydb under selinux_state.ss locks,
+          # and selinux_hide degrades to stubs.
+          if ! grep -qs 'policy_mutex' "$KERNEL/security/selinux/include/security.h"; then
+            echo "kernel selinux has no selinux_policy, backporting rules/sepolicy"
+            python3 "$GITHUB_WORKSPACE/.github/compat/backport_selinux.py"
+            cp "$GITHUB_WORKSPACE/.github/compat/selinux_hide_stub.c" \
+              drivers/kernelsu/feature/selinux_hide.c
+          fi
+
+          # copy_{from,to}_user_nofault exist only since 5.8. The call sites
+          # check for a zero return, which matches plain copy_*_user; the
+          # addressed memory is a struct stat we just wrote for PID 1.
+          if ! grep -qs 'copy_from_user_nofault' "$KERNEL/include/linux/uaccess.h"; then
+            echo "kernel lacks copy_*_user_nofault, mapping to copy_*_user (pre-5.8)"
+            grep -rl 'copy_from_user_nofault' drivers/kernelsu | while read -r f; do
+              sed -i 's/\bcopy_from_user_nofault\b/copy_from_user/g' "$f"
+            done
+            grep -rl 'copy_to_user_nofault' drivers/kernelsu | while read -r f; do
+              sed -i 's/\bcopy_to_user_nofault\b/copy_to_user/g' "$f"
+            done
+          fi
+
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
