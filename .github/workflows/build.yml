@@ -16,9 +16,9 @@ on:
         required: false
         default: main
       toolchain:
-        description: Toolchain (gcc or clang)
+        description: Toolchain (clang or gcc)
         required: false
-        default: gcc
+        default: clang
       make_defconfig:
         description: Base defconfig
         required: false
@@ -125,13 +125,28 @@ jobs:
           echo "--- kernelsu ---"
           ls drivers/kernelsu | head
 
+      - name: Prepare toolchain
+        run: |
+          set -e
+          # The device tree sets TARGET_KERNEL_NO_GCC := true; this kernel is
+          # meant to be built with clang. GCC >= 12 additionally rejects
+          # __always_inline functions that take variable argument lists
+          # (kernel/trace/bpf_trace.c: bpf_do_trace_printk).
+          if [ "${{ inputs.toolchain }}" = "clang" ]; then
+            echo "PATH=/usr/lib/llvm-14/bin:$PATH" >> "$GITHUB_ENV"
+            echo "MAKE_TOOLCHAIN=CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          else
+            echo "MAKE_TOOLCHAIN=CROSS_COMPILE=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          fi
+          clang --version | head -2 || true
+
       - name: Configure kernel
         run: |
           set -e
           cd kernel
           export ARCH=arm64 SUBARCH=arm64
 
-          make O=out ARCH=arm64 "${{ inputs.make_defconfig }}"
+          make O=out ARCH=arm64 $MAKE_TOOLCHAIN "${{ inputs.make_defconfig }}"
 
           # Concatenate device fragments and feed them through the kconfig
           # machinery so they are layered ON TOP of the defconfig.
@@ -171,7 +186,7 @@ jobs:
           grep -E '^CONFIG_(MODULES|KPROBES|KSU)=|^# CONFIG_(MODULES|KPROBES|KSU) ' out/.config || true
 
           apply_force
-          make O=out ARCH=arm64 olddefconfig
+          make O=out ARCH=arm64 $MAKE_TOOLCHAIN olddefconfig
 
           echo "=== after olddefconfig ==="
           grep -E '^CONFIG_(MODULES|KPROBES|KSU)=|^# CONFIG_(MODULES|KPROBES|KSU) ' out/.config || true
@@ -181,14 +196,14 @@ jobs:
           if ! grep -q '^CONFIG_KSU=y' out/.config; then
             echo "::warning::CONFIG_KSU dropped by olddefconfig, forcing again"
             apply_force
-            make O=out ARCH=arm64 syncconfig || true
+            make O=out ARCH=arm64 $MAKE_TOOLCHAIN syncconfig || true
           fi
 
           echo "=== debug: Kconfig injection ==="
           grep -n 'kernelsu' drivers/Kconfig drivers/Makefile || true
           ls -l drivers/kernelsu/Kconfig || true
           echo "=== debug: kconfig knows KSU? ==="
-          make O=out ARCH=arm64 listnewconfig 2>&1 | grep -i -E 'ksu|kprobe' || echo "(no KSU/KPROBE in listnewconfig)"
+          make O=out ARCH=arm64 $MAKE_TOOLCHAIN listnewconfig 2>&1 | grep -i -E 'ksu|kprobe' || echo "(no KSU/KPROBE in listnewconfig)"
 
           echo "=== relevant config ==="
           grep -E '^CONFIG_(KSU|KPROBES|KPROBE_EVENTS|EXT4_FS|KALLSYMS|KALLSYMS_ALL|OVERLAY_FS|MODULES)=|^# CONFIG_(KPROBES|KSU|MODULES) ' out/.config || true
@@ -202,14 +217,8 @@ jobs:
           cd kernel
           export ARCH=arm64 SUBARCH=arm64
 
-          if [ "${{ inputs.toolchain }}" = "clang" ]; then
-            export PATH="/usr/lib/llvm-14/bin:$PATH"
-            MAKE_ARGS="CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
-          else
-            MAKE_ARGS="CROSS_COMPILE=aarch64-linux-gnu-"
-          fi
-
-          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_ARGS Image.gz 2>&1 | tee build.log
+          echo "toolchain args: $MAKE_TOOLCHAIN"
+          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN Image.gz 2>&1 | tee build.log
 
           ls -la out/arch/arm64/boot/Image.gz
           echo "KERNEL_BYTES=$(stat -c %s out/arch/arm64/boot/Image.gz)" >> "$GITHUB_ENV"
