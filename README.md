@@ -9,6 +9,19 @@ Xiaomi Mi MIX 2S（polaris / SDM845）内核 **4.19.325** + **SukiSU-Ultra** 的
 > 为什么要开 `CONFIG_KPROBES`：SukiSU 的 `config KSU` 依赖 `KPROBES && EXT4_FS`，
 > 而该内核树默认 `CONFIG_KPROBES=n`，工作流里会显式打开。
 
+**当前状态：构建通过（clang，SukiSU main @ v3.0.0-r1-2e2c327e）。尚未真机刷入验证，首次刷机前务必备份原 boot。**
+
+## 4.19 兼容层（`.github/compat/`）
+
+SukiSU main 面向 5.x+ 内核，以下文件在构建时按内核头文件探测自动应用（全部带版本守卫，对新内核无副作用）：
+
+- `backport_misc.py`：`TWA_RESUME`→`true`（5.7-）、`vdso_clock_mode`→`vdso.clock_mode`（5.4-）、`seccomp.filter_count` 守卫 + `seccomp_filter_release`→`put_seccomp_filter`（5.11-）、`path_umount`/`path_mount`→`set_fs(KERNEL_DS)`+`ksys_umount`/`ksys_mount`（5.9-）、`task_pgrp`/`tasklist_lock` 头文件补齐
+- `backport_selinux.py`：`selinux/rules.c` 改为就地修改 `selinux_state.ss` 活策略（5.0 前没有 `struct selinux_policy` 快照机制）
+- `sepolicy_419.c`：整体替换 `selinux/sepolicy.c`——采用 KernelSU v0.9.5 的实现（最后一个支持 4.19 flex_array avtab 的官方版本），导出 API 与 SukiSU 完全同名同签名
+- `selinux_hide_stub.c`、`seccomp_cache_stub.c`：对应特性降级为 no-op
+
+4.19 上的功能降级：**selinux_hide 不可用**（依赖 5.x 策略快照 API）；SELinux 规则为就地修改（无事务回滚）；原始类型元数据追踪跳过。其余 SukiSU 功能（su 授权、ksud、supercall 协议、挂载命名空间、模块系统）均为完整实现。
+
 ## 构建
 
 Actions → `build-polaris-sukisu` → Run workflow，参数：
