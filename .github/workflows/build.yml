@@ -121,6 +121,15 @@ jobs:
           test -f drivers/kernelsu/include/uapi/app_profile.h || {
             echo "::error::uapi headers not materialised"; exit 1; }
 
+          # MODULE_IMPORT_NS() only exists since 5.4; on 4.19 it expands to
+          # nothing and the namespace token becomes a syntax error.
+          if ! grep -qs 'define MODULE_IMPORT_NS' "$KERNEL/include/linux/module.h"; then
+            echo "kernel has no MODULE_IMPORT_NS, stripping it from SukiSU"
+            grep -rl 'MODULE_IMPORT_NS' drivers/kernelsu | while read -r f; do
+              sed -i -E 's@^MODULE_IMPORT_NS\((.*)\);.*$@/* MODULE_IMPORT_NS(\1): not available on this kernel */@' "$f"
+            done
+          fi
+
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
@@ -219,6 +228,16 @@ jobs:
 
           grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
           grep -q '^CONFIG_KPROBES=y' out/.config || { echo "::error::CONFIG_KPROBES not enabled"; exit 1; }
+
+      - name: Compile SukiSU objects only (fast feedback)
+        run: |
+          set -e
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+          # Build just the driver so SukiSU API mismatches surface in minutes
+          # instead of at the end of a full kernel build.
+          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN \
+            drivers/kernelsu/ 2>&1 | tail -60
 
       - name: Build kernel image
         run: |
