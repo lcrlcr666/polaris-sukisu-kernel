@@ -144,6 +144,22 @@ jobs:
             sed -i '/^#include <linux\/minmax\.h>$/d' drivers/kernelsu/sulog/event.c
           fi
 
+          # copy_{to,from}_kernel_nofault and strncpy_from_kernel_nofault exist
+          # only since 5.8; on 4.19 the equivalents are probe_kernel_write,
+          # probe_kernel_read and strncpy_from_unsafe (all in linux/uaccess.h).
+          if ! grep -qs 'copy_to_kernel_nofault' "$KERNEL/include/linux/uaccess.h"; then
+            echo "kernel lacks *_kernel_nofault, mapping to probe_kernel_* (pre-5.8)"
+            grep -rl 'copy_to_kernel_nofault' drivers/kernelsu | while read -r f; do
+              sed -i 's/\bcopy_to_kernel_nofault\b/probe_kernel_write/g' "$f"
+            done
+            grep -rl 'copy_from_kernel_nofault' drivers/kernelsu | while read -r f; do
+              sed -i 's/\bcopy_from_kernel_nofault\b/probe_kernel_read/g' "$f"
+            done
+            grep -rl 'strncpy_from_kernel_nofault' drivers/kernelsu | while read -r f; do
+              sed -i 's/\bstrncpy_from_kernel_nofault\b/strncpy_from_unsafe/g' "$f"
+            done
+          fi
+
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
