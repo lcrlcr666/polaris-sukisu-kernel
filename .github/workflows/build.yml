@@ -112,6 +112,15 @@ jobs:
           rm -rf drivers/kernelsu
           cp -a "$KSU/kernel" drivers/kernelsu
 
+          # kernel/include/uapi is a symlink to ../../uapi (repo root). Once the
+          # kernel dir is copied to drivers/kernelsu it would point at
+          # drivers/uapi, which does not exist, so materialise the real dir.
+          rm -f drivers/kernelsu/include/uapi
+          mkdir -p drivers/kernelsu/include/uapi
+          cp -a "$KSU/uapi/." drivers/kernelsu/include/uapi/
+          test -f drivers/kernelsu/include/uapi/app_profile.h || {
+            echo "::error::uapi headers not materialised"; exit 1; }
+
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
