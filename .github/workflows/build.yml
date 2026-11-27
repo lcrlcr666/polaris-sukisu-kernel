@@ -254,8 +254,20 @@ jobs:
           # SukiSU sources that include selinux headers.
           make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN \
             security/selinux/ 2>&1 | tail -5
+          # Full log to file: objdump DWARF warnings would flood any tail window
+          # and hide the real compile error.
+          set +e
           make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN \
-            drivers/kernelsu/ 2>&1 | tail -80
+            drivers/kernelsu/ > /tmp/ksu_build.log 2>&1
+          rc=$?
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "::error::SukiSU compile failed, error context:"
+            grep -v 'objdump' /tmp/ksu_build.log | grep -iE -C4 'error|undefined reference|implicit declaration' | head -120
+            exit $rc
+          fi
+          echo "SukiSU objects compiled OK"
+          grep -v 'objdump' /tmp/ksu_build.log | tail -20
 
       - name: Build kernel image
         run: |
