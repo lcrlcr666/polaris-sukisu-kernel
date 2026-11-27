@@ -130,6 +130,20 @@ jobs:
             done
           fi
 
+          # linux/pgtable.h exists only since 5.8; sucompat.c includes it but
+          # uses no pgtable symbols, so drop the include when absent.
+          if [ ! -f "$KERNEL/include/linux/pgtable.h" ]; then
+            echo "kernel has no linux/pgtable.h, dropping unused include"
+            sed -i '/^#include <linux\/pgtable\.h>$/d' drivers/kernelsu/feature/sucompat.c
+          fi
+
+          # linux/minmax.h exists only since 5.10; min/max/min_t live in
+          # linux/kernel.h on older kernels.
+          if [ ! -f "$KERNEL/include/linux/minmax.h" ]; then
+            echo "kernel has no linux/minmax.h, dropping include"
+            sed -i '/^#include <linux\/minmax\.h>$/d' drivers/kernelsu/sulog/event.c
+          fi
+
           grep -q 'kernelsu' drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
 
@@ -231,13 +245,13 @@ jobs:
 
       - name: Compile SukiSU objects only (fast feedback)
         run: |
-          set -e
+          set -eo pipefail
           cd kernel
           export ARCH=arm64 SUBARCH=arm64
           # Build just the driver so SukiSU API mismatches surface in minutes
           # instead of at the end of a full kernel build.
           make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN \
-            drivers/kernelsu/ 2>&1 | tail -60
+            drivers/kernelsu/ 2>&1 | tail -80
 
       - name: Build kernel image
         run: |
