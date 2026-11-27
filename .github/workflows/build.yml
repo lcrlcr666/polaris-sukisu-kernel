@@ -1,0 +1,186 @@
+name: build-polaris-sukisu
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: Kernel source repository
+        required: false
+        default: https://github.com/duckyduckG/android_kernel_xiaomi_sdm845_419.git
+      kernel_branch:
+        description: Kernel branch (must be 4.19.325)
+        required: false
+        default: perf
+      sukisu_ref:
+        description: SukiSU-Ultra tag/branch/commit
+        required: false
+        default: main
+      toolchain:
+        description: Toolchain (gcc or clang)
+        required: false
+        default: gcc
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev lz4 xz-utils zstd cpio \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            clang lld llvm \
+            python3 git curl ca-certificates zip unzip
+
+      - name: Clone kernel source
+        run: |
+          set -e
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
+            "${{ inputs.kernel_repo }}" kernel
+          cd kernel
+          echo "KERNEL_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          head -5 Makefile
+
+      - name: Verify polaris support present
+        run: |
+          set -e
+          cd kernel
+          test -f arch/arm64/configs/vendor/sdm845-perf_defconfig \
+            || { echo "::error::missing base defconfig"; exit 1; }
+          test -f arch/arm64/configs/vendor/xiaomi/polaris.config \
+            || { echo "::error::missing polaris.config"; exit 1; }
+          test -d drivers \
+            || { echo "::error::no drivers/ directory"; exit 1; }
+          echo "OK: polaris configs present"
+
+      - name: Fetch SukiSU-Ultra
+        run: |
+          set -e
+          git clone --depth=1 -b "${{ inputs.sukisu_ref }}" \
+            https://github.com/SukiSU-Ultra/SukiSU-Ultra.git sukisu || \
+          git clone https://github.com/SukiSU-Ultra/SukiSU-Ultra.git sukisu
+          cd sukisu
+          echo "SUKISU_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "SUKISU_DESC=$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          test -d kernel/core || { echo "::error::SukiSU kernel/ layout unexpected"; exit 1; }
+
+      - name: Integrate SukiSU into kernel tree
+        run: |
+          set -e
+          cd kernel
+          KSU="$GITHUB_WORKSPACE/sukisu"
+
+          rm -rf drivers/kernelsu
+          cp -a "$KSU/kernel" drivers/kernelsu
+
+          grep -q 'kernelsu' drivers/Makefile || \
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          echo "--- drivers/Makefile tail ---"
+          tail -3 drivers/Makefile
+          echo "--- drivers/Kconfig tail ---"
+          tail -4 drivers/Kconfig
+          echo "--- kernelsu ---"
+          ls drivers/kernelsu | head
+
+      - name: Configure kernel
+        run: |
+          set -e
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+
+          make O=out ARCH=arm64 "${{ inputs.make_defconfig }}"
+
+          for frag in vendor/xiaomi/sdm845-common.config vendor/xiaomi/polaris.config; do
+            if [ -f "arch/arm64/configs/$frag" ]; then
+              echo "applying fragment: $frag"
+              scripts/kconfig/merge_config.sh -O out -m out/.config \
+                "arch/arm64/configs/$frag" || true
+            fi
+          done
+
+          # SukiSU Kconfig: "depends on KPROBES && EXT4_FS" - the stock tree
+          # ships CONFIG_KPROBES=n, so enable it explicitly.
+          ./scripts/config --file out/.config \
+            -e KPROBES \
+            -e KPROBE_EVENTS \
+            -e EXT4_FS \
+            -e KSU \
+            -e KALLSYMS \
+            -e KALLSYMS_ALL \
+            -e OVERLAY_FS \
+            -d MODULE_SIG
+
+          make O=out ARCH=arm64 olddefconfig
+
+          echo "=== relevant config ==="
+          grep -E '^CONFIG_(KSU|KPROBES|EXT4_FS|KALLSYMS|OVERLAY_FS|MODULE_SIG)\b|^# CONFIG_(KPROBES|MODULE_SIG|KSU) ' out/.config || true
+
+          grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
+
+      - name: Build kernel image
+        run: |
+          set -e
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+
+          if [ "${{ inputs.toolchain }}" = "clang" ]; then
+            export PATH="/usr/lib/llvm-14/bin:$PATH"
+            MAKE_ARGS="CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
+          else
+            MAKE_ARGS="CROSS_COMPILE=aarch64-linux-gnu-"
+          fi
+
+          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_ARGS Image.gz 2>&1 | tee build.log
+
+          ls -la out/arch/arm64/boot/Image.gz
+          echo "KERNEL_BYTES=$(stat -c %s out/arch/arm64/boot/Image.gz)" >> "$GITHUB_ENV"
+
+      - name: Repack boot image (stock header + ramdisk + DTB)
+        run: |
+          set -e
+          python3 scripts/repack_boot.py \
+            --kernel kernel/out/arch/arm64/boot/Image.gz \
+            --out polaris-boot-sukisu.img
+          ls -l polaris-boot-sukisu.img
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-sukisu-${{ github.run_number }}
+          path: |
+            polaris-boot-sukisu.img
+            kernel/out/arch/arm64/boot/Image.gz
+            kernel/out/.config
+            kernel/build.log
+          if-no-files-found: warn
+
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          NOTES="polaris 4.19.325 + SukiSU-Ultra
+          kernel: ${{ inputs.kernel_repo }} @ ${{ inputs.kernel_branch }} (${KERNEL_SHA})
+          sukisu: ${SUKISU_DESC} (${SUKISU_SHA})
+          toolchain: ${{ inputs.toolchain }}"
+          gh release create "$TAG" polaris-boot-sukisu.img \
+            --title "$TAG" --notes "$NOTES" || true
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
