@@ -19,6 +19,10 @@ on:
         description: Toolchain (gcc or clang)
         required: false
         default: gcc
+      make_defconfig:
+        description: Base defconfig
+        required: false
+        default: vendor/sdm845-perf_defconfig
 
 jobs:
   build:
@@ -108,11 +112,10 @@ jobs:
           for frag in vendor/xiaomi/sdm845-common.config vendor/xiaomi/polaris.config; do
             if [ -f "arch/arm64/configs/$frag" ]; then
               echo "applying fragment: $frag"
-              scripts/kconfig/merge_config.sh -O out -m out/.config \
+              scripts/kconfig/merge_config.sh -O out -m \
                 "arch/arm64/configs/$frag" || true
             fi
           done
-
           # SukiSU Kconfig: "depends on KPROBES && EXT4_FS" - the stock tree
           # ships CONFIG_KPROBES=n, so enable it explicitly.
           ./scripts/config --file out/.config \
