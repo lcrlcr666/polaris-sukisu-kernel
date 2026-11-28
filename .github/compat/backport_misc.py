@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Misc SukiSU backports for pre-5.11 kernels (run from the kernel tree root).
+"""Misc KernelSU backports for pre-5.11 kernels (run from the kernel tree root).
+
+Used by both the SukiSU-Ultra and the official KernelSU trees, so every patch
+target is optional: layouts differ between the two projects (SukiSU has
+extension/cpu_spoof.c, official has no such file) and a missing file is
+skipped rather than fatal. A file that exists but whose pattern drifted is
+still an error, because that means upstream changed and the backport needs
+review.
 
 - policy/allowlist.c: TWA_RESUME / task_work_add(notify) is 5.7+; older
   kernels take a bool notify argument. put_task_struct() needs
@@ -9,9 +16,14 @@
 - policy/app_profile.c: struct seccomp.filter_count is 5.11+.
 """
 import io
+import os
 import re
 
+
 def edit(path, fn):
+    if not os.path.exists(path):
+        print("%s absent in this tree, skipping" % path)
+        return
     s = io.open(path, encoding="utf-8").read()
     s = fn(s)
     io.open(path, "w", encoding="utf-8", newline="\n").write(s)
