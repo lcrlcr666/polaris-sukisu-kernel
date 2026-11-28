@@ -332,18 +332,18 @@ jobs:
               # The window stays ordinary RAM; the panic handler writes its
               # record at panic time and a warm reset preserves it, so the next
               # kernel booted with the same cmdline can read it back.
-              python3 - "${{ inputs.ksu_bisect }}" <<'PY'
-import io, re, sys
-p = "out/.config"
-s = io.open(p, encoding="utf-8").read()
-extra = (" ramoops.mem_address=0x1fd000000 ramoops.mem_size=0x400000"
-         " ramoops.record_size=0x80000 ramoops.dump_oops=1")
-m = re.search(r'^CONFIG_CMDLINE="(.*)"$', s, re.M)
-assert m, "CONFIG_CMDLINE not found"
-s = s[:m.start()] + 'CONFIG_CMDLINE="%s%s"' % (m.group(1), extra) + s[m.end():]
-io.open(p, "w", encoding="utf-8", newline="\n").write(s)
-print("ramoops cmdline appended: %s%s" % (m.group(1), extra))
-PY
+              python3 - <<'PY'
+          import io
+          import re
+          p = "out/.config"
+          s = io.open(p, encoding="utf-8").read()
+          extra = " ramoops.mem_address=0x1fd000000 ramoops.mem_size=0x400000 ramoops.record_size=0x80000 ramoops.dump_oops=1"
+          m = re.search(r'^CONFIG_CMDLINE="(.*)"$', s, re.M)
+          assert m, "CONFIG_CMDLINE not found"
+          s = s[:m.start()] + 'CONFIG_CMDLINE="%s%s"' % (m.group(1), extra) + s[m.end():]
+          io.open(p, "w", encoding="utf-8", newline="\n").write(s)
+          print("ramoops cmdline appended:" + m.group(1) + extra)
+          PY
             fi
 
             # Only the SukiSU delta is layered on top.
