@@ -326,13 +326,24 @@ jobs:
             mkdir -p out
             cp ../assets/polaris-stock.config out/.config
             if [ "${{ inputs.ramoops_test }}" = "true" ]; then
-              # Reserve 4MB just below the RAM top (0x1fd4a0000) and point the
-              # built-in ramoops driver at it, so a crashed kernel's console
-              # log survives the warm reset and can be harvested from a
-              # bootable kernel that shares the same cmdline.
-              sed -i 's|^CONFIG_CMDLINE="\(.*\)"$|CONFIG_CMDLINE="\1 memmap=4M\$0x1fd000000 ramoops.mem_address=0x1fd000000 ramoops.mem_size=0x400000 ramoops.record_size=0x40000 ramoops.dump_oops=1"|' out/.config
-              echo "ramoops cmdline appended:"
-              grep '^CONFIG_CMDLINE=' out/.config
+              # Point the built-in pstore/ram driver at a fixed 4MB window just
+              # below the RAM top (0x1fd4a0000). Deliberately NO memmap=: that
+              # verb reserves the range early and killed the boot outright.
+              # The window stays ordinary RAM; the panic handler writes its
+              # record at panic time and a warm reset preserves it, so the next
+              # kernel booted with the same cmdline can read it back.
+              python3 - "${{ inputs.ksu_bisect }}" <<'PY'
+import io, re, sys
+p = "out/.config"
+s = io.open(p, encoding="utf-8").read()
+extra = (" ramoops.mem_address=0x1fd000000 ramoops.mem_size=0x400000"
+         " ramoops.record_size=0x80000 ramoops.dump_oops=1")
+m = re.search(r'^CONFIG_CMDLINE="(.*)"$', s, re.M)
+assert m, "CONFIG_CMDLINE not found"
+s = s[:m.start()] + 'CONFIG_CMDLINE="%s%s"' % (m.group(1), extra) + s[m.end():]
+io.open(p, "w", encoding="utf-8", newline="\n").write(s)
+print("ramoops cmdline appended: %s%s" % (m.group(1), extra))
+PY
             fi
 
             # Only the SukiSU delta is layered on top.
