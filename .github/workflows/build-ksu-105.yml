@@ -197,7 +197,14 @@ jobs:
           clang --version | head -2 || true
 
       - name: Adapt KernelSU v1.0.x SELinux layer to 4.19
-        run: python3 "$GITHUB_WORKSPACE/.github/compat/backport_105_selinux.py"
+        run: |
+          set -e
+          # Each step starts at the workspace root; the kernel tree is ./kernel.
+          cd kernel
+          test -f drivers/kernelsu/selinux/rules.c || {
+            echo "::error::drivers/kernelsu/selinux/rules.c not found after integration"; exit 1; }
+          python3 "$GITHUB_WORKSPACE/.github/compat/backport_105_selinux.py"
+          grep -n -A 8 'static struct policydb \*get_policydb' drivers/kernelsu/selinux/rules.c
 
       - name: Configure kernel
         run: |
