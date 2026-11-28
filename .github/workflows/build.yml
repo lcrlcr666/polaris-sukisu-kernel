@@ -291,6 +291,7 @@ jobs:
               'CONFIG_KSU=y' \
               'CONFIG_KSU_MANUAL_SU=y' \
               '# CONFIG_MODULE_SIG is not set' \
+              '# CONFIG_XDP_SOCKETS is not set' \
               > /tmp/ksu_frag.config
             scripts/kconfig/merge_config.sh -O out -m \
               out/.config /tmp/ksu_frag.config
