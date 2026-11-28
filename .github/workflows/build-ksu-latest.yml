@@ -1,0 +1,509 @@
+name: build-polaris-ksu-latest
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: Kernel source repository
+        required: false
+        default: https://github.com/duckyduckG/android_kernel_xiaomi_sdm845_419.git
+      kernel_branch:
+        description: Kernel branch (must be 4.19.325)
+        required: false
+        default: perf
+      ksu_ref:
+        description: Official KernelSU tag/branch/commit
+        required: false
+        default: v3.3.1
+      toolchain:
+        description: Toolchain (clang or gcc)
+        required: false
+        default: clang
+      enable_ksu:
+        description: Integrate KernelSU (official) (false = plain kernel for boot isolation)
+        required: false
+        default: "true"
+      ksu_bisect:
+        description: "Boot bisect: disable one KSU init group (none/g1_selinux/g2_syscall/g3_runtime)"
+        required: false
+        default: "none"
+      ramoops_test:
+        description: Append ramoops+memmap params to CONFIG_CMDLINE for crash-log harvesting
+        required: false
+        default: "false"
+      make_defconfig:
+        description: Base defconfig
+        required: false
+        default: vendor/sdm845-perf_defconfig
+      techpack_repo:
+        description: techpack source repository (provides techpack/mi845)
+        required: false
+        default: https://github.com/duckyduckG/kernel_techpack_mi845_419.git
+      techpack_branch:
+        description: techpack branch
+        required: false
+        default: main
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev lz4 xz-utils zstd cpio \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            clang lld llvm \
+            python3 git curl ca-certificates zip unzip
+
+      - name: Clone kernel source
+        run: |
+          set -e
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
+            "${{ inputs.kernel_repo }}" kernel
+          cd kernel
+          echo "KERNEL_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          head -5 Makefile
+
+      - name: Clone techpack source (techpack/mi845)
+        run: |
+          set -e
+          git clone --depth=1 -b "${{ inputs.techpack_branch }}" \
+            "${{ inputs.techpack_repo }}" techpack_src || \
+          git clone "${{ inputs.techpack_repo }}" techpack_src
+          cd techpack_src
+          echo "TECHPACK_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          test -f Kconfig || { echo "::error::techpack Kconfig missing"; exit 1; }
+
+          rm -rf ../kernel/techpack/mi845
+          mkdir -p ../kernel/techpack/mi845
+          cp -a . ../kernel/techpack/mi845/
+          echo "--- techpack/mi845 ---"
+          ls ../kernel/techpack/mi845 | head
+
+      - name: Verify polaris support present
+        run: |
+          set -e
+          cd kernel
+          test -f arch/arm64/configs/vendor/sdm845-perf_defconfig \
+            || { echo "::error::missing base defconfig"; exit 1; }
+          test -f arch/arm64/configs/vendor/xiaomi/polaris.config \
+            || { echo "::error::missing polaris.config"; exit 1; }
+          test -d drivers \
+            || { echo "::error::no drivers/ directory"; exit 1; }
+          echo "OK: polaris configs present"
+
+      - name: Fetch KernelSU (official)
+        if: inputs.enable_ksu == 'true'
+        run: |
+          set -e
+          git clone --depth=1 -b "${{ inputs.ksu_ref }}" \
+            https://github.com/tiann/KernelSU.git sukisu || \
+          git clone https://github.com/tiann/KernelSU.git sukisu
+          cd sukisu
+          echo "KSU_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "KSU_DESC=$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          test -d kernel/core || { echo "::error::KernelSU kernel/ layout unexpected"; exit 1; }
+
+      - name: Integrate KernelSU into kernel tree
+        if: inputs.enable_ksu == 'true'
+        run: |
+          set -e
+          cd kernel
+          KERNEL=.
+          KSU="$GITHUB_WORKSPACE/sukisu"
+
+          rm -rf drivers/kernelsu
+          cp -a "$KSU/kernel" drivers/kernelsu
+
+          # kernel/include/uapi is a symlink to ../../uapi (repo root). Once the
+          # kernel dir is copied to drivers/kernelsu it would point at
+          # drivers/uapi, which does not exist, so materialise the real dir.
+          rm -f drivers/kernelsu/include/uapi
+          mkdir -p drivers/kernelsu/include/uapi
+          cp -a "$KSU/uapi/." drivers/kernelsu/include/uapi/
+          test -f drivers/kernelsu/include/uapi/app_profile.h || {
+            echo "::error::uapi headers not materialised"; exit 1; }
+
+          # MODULE_IMPORT_NS() only exists since 5.4; on 4.19 it expands to
+          # nothing and the namespace token becomes a syntax error.
+          if ! grep -qs 'define MODULE_IMPORT_NS' "$KERNEL/include/linux/module.h"; then
+            echo "kernel has no MODULE_IMPORT_NS, stripping it from KernelSU"
+            grep -rl 'MODULE_IMPORT_NS' drivers/kernelsu | while read -r f; do
+              sed -i -E 's@^MODULE_IMPORT_NS\((.*)\);.*$@/* MODULE_IMPORT_NS(\1): not available on this kernel */@' "$f"
+            done
+          fi
+
+          # linux/pgtable.h exists only since 5.8; sucompat.c includes it but
+          # uses no pgtable symbols, so drop the include when absent.
+          if [ ! -f "$KERNEL/include/linux/pgtable.h" ]; then
+            echo "kernel has no linux/pgtable.h, dropping unused include"
+            sed -i '/^#include <linux\/pgtable\.h>$/d' drivers/kernelsu/feature/sucompat.c
+          fi
+
+          # linux/minmax.h exists only since 5.10; min/max/min_t live in
+          # linux/kernel.h on older kernels.
+          if [ ! -f "$KERNEL/include/linux/minmax.h" ]; then
+            echo "kernel has no linux/minmax.h, dropping include"
+            sed -i '/^#include <linux\/minmax\.h>$/d' drivers/kernelsu/sulog/event.c
+          fi
+
+          # copy_{to,from}_kernel_nofault and strncpy_from_kernel_nofault exist
+          # only since 5.8; on 4.19 the equivalents are probe_kernel_write,
+          # probe_kernel_read and strncpy_from_unsafe (all in linux/uaccess.h).
+          if ! grep -qs 'copy_to_kernel_nofault' "$KERNEL/include/linux/uaccess.h"; then
+            echo "kernel lacks *_kernel_nofault, mapping to probe_kernel_* (pre-5.8)"
+            grep -rl 'copy_to_kernel_nofault' drivers/kernelsu | while read -r f; do
+              sed -i 's/\bcopy_to_kernel_nofault\b/probe_kernel_write/g' "$f"
+            done
+            grep -rl 'copy_from_kernel_nofault' drivers/kernelsu | while read -r f; do
+              sed -i 's/\bcopy_from_kernel_nofault\b/probe_kernel_read/g' "$f"
+            done
+            grep -rl 'strncpy_from_kernel_nofault' drivers/kernelsu | while read -r f; do
+              sed -i 's/\bstrncpy_from_kernel_nofault\b/strncpy_from_unsafe/g' "$f"
+            done
+          fi
+
+          # 4.19 has no include/uapi/linux/mount.h; the MS_* flags it wants
+          # live in uapi/linux/fs.h, already pulled in via linux/fs.h.
+          if [ ! -f "$KERNEL/include/uapi/linux/mount.h" ]; then
+            echo "kernel has no uapi/linux/mount.h, dropping include"
+            sed -i '/^#include <uapi\/linux\/mount\.h>$/d' drivers/kernelsu/infra/su_mount_ns.c
+          fi
+
+          # The seccomp action cache (SECCOMP_ARCH_NATIVE_NR) is only visible
+          # since the 5.11 asm/seccomp.h refactor; make the helpers no-ops
+          # on kernels that have no cache to poke.
+          if ! grep -qs 'SECCOMP_ARCH_NATIVE_NR' "$KERNEL/arch/arm64/include/asm/seccomp.h"; then
+            echo "kernel has no seccomp action cache, stubbing seccomp_cache.c"
+            cp "$GITHUB_WORKSPACE/.github/compat/seccomp_cache_stub.c" \
+              drivers/kernelsu/infra/seccomp_cache.c
+          fi
+
+          # file_wrapper.c uses f_op->iopoll (5.1+) and f_op->remap_file_range
+          # (5.5+). On older kernels guard them out and fall back to the
+          # clone_file_range/dedupe_file_range pair.
+          if ! grep -qs 'remap_file_range' "$KERNEL/include/linux/fs.h"; then
+            echo "kernel file_operations lacks remap_file_range, backporting file_wrapper.c"
+            python3 "$GITHUB_WORKSPACE/.github/compat/backport_file_wrapper.py" \
+              drivers/kernelsu/infra/file_wrapper.c
+          fi
+
+          # fsnotify_ops.handle_inode_event() only exists since 5.2; older
+          # kernels have a single handle_event() hook.
+          if ! grep -qs 'handle_inode_event' "$KERNEL/include/linux/fsnotify_backend.h"; then
+            echo "kernel fsnotify has no handle_inode_event, backporting pkg_observer.c"
+            python3 "$GITHUB_WORKSPACE/.github/compat/backport_pkg_observer.py" \
+              drivers/kernelsu/manager/pkg_observer.c
+          fi
+
+          # Pre-5.11 kernel backports: task_work_add TWA_RESUME (5.7),
+          # clocksource.vdso_clock_mode (5.4), seccomp.filter_count (5.11).
+          # The script inserts compile-time version guards, so it is safe on
+          # any kernel; gate on the newest dependency to skip it when unused.
+          if ! grep -qs 'filter_count' "$KERNEL/include/linux/seccomp.h"; then
+            echo "pre-5.11 kernel, applying misc backports"
+            python3 "$GITHUB_WORKSPACE/.github/compat/backport_misc.py"
+          fi
+
+          # Pre-5.0 kernels have no struct selinux_policy / policy_mutex:
+          # rules.c mutates the live policydb under selinux_state.ss locks,
+          # sepolicy.c is replaced with the last flex_array-era implementation
+          # (KernelSU v0.9.5), and selinux_hide degrades to stubs.
+          if ! grep -qs 'policy_mutex' "$KERNEL/security/selinux/include/security.h"; then
+            echo "kernel selinux has no selinux_policy, backporting rules/sepolicy"
+            python3 "$GITHUB_WORKSPACE/.github/compat/backport_selinux.py"
+            cp "$GITHUB_WORKSPACE/.github/compat/sepolicy_419.c" \
+              drivers/kernelsu/selinux/sepolicy.c
+            cp "$GITHUB_WORKSPACE/.github/compat/selinux_hide_stub.c" \
+              drivers/kernelsu/feature/selinux_hide.c
+            # tasklist_lock is declared in linux/sched/task.h on 4.19
+            grep -q 'sched/task\.h' drivers/kernelsu/supercall/dispatch.c || \
+              sed -i '0,/^#include /s//#include <linux\/sched\/task.h>\n#include /' \
+                drivers/kernelsu/supercall/dispatch.c
+          fi
+
+          # copy_{from,to}_user_nofault exist only since 5.8. The call sites
+          # check for a zero return, which matches plain copy_*_user; the
+          # addressed memory is a struct stat we just wrote for PID 1.
+          if ! grep -qs 'copy_from_user_nofault' "$KERNEL/include/linux/uaccess.h"; then
+            echo "kernel lacks copy_*_user_nofault, mapping to copy_*_user (pre-5.8)"
+            grep -rl 'copy_from_user_nofault' drivers/kernelsu | while read -r f; do
+              sed -i 's/\bcopy_from_user_nofault\b/copy_from_user/g' "$f"
+            done
+            grep -rl 'copy_to_user_nofault' drivers/kernelsu | while read -r f; do
+              sed -i 's/\bcopy_to_user_nofault\b/copy_to_user/g' "$f"
+            done
+          fi
+
+          grep -q 'kernelsu' drivers/Makefile || \
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          # --- boot-failure bisection: neuter one KSU init group ---
+          BISECT="${{ inputs.ksu_bisect }}"
+          INITC=drivers/kernelsu/core/init.c
+          comment_call() {
+            sed -i -E "s/^([[:space:]]*)$1\(\);/\1\/* bisect:$1 disabled *\//" "$INITC"
+          }
+          case "$BISECT" in
+            g1_selinux)
+              for f in ksu_lsm_hook_init ksu_selinux_hide_init; do
+                comment_call "$f"
+              done
+              ;;
+            g2_syscall)
+              for f in ksu_syscall_hook_init ksu_syscall_hook_manager_init; do
+                comment_call "$f"
+              done
+              ;;
+            g3_runtime)
+              for f in ksu_feature_init ksu_sulog_init ksu_adb_root_init \
+                       ksu_shell_su_adb_only_init ksu_supercalls_init \
+                       ksu_app_profile_init ksu_allowlist_init \
+                       ksu_throne_tracker_init ksu_observer_init \
+                       ksu_file_wrapper_init ksu_ksud_init \
+                       ksu_module_blacklist_init; do
+                comment_call "$f"
+              done
+              ;;
+          esac
+          if [ "$BISECT" != "none" ]; then
+            echo "--- bisected init.c (disabled calls) ---"
+            grep -n 'bisect' "$INITC" || true
+          fi
+
+          echo "--- drivers/Makefile tail ---"
+          tail -3 drivers/Makefile
+          echo "--- drivers/Kconfig tail ---"
+          tail -4 drivers/Kconfig
+          echo "--- kernelsu ---"
+          ls drivers/kernelsu | head
+
+      - name: Prepare toolchain
+        run: |
+          set -e
+          # The device tree sets TARGET_KERNEL_NO_GCC := true; this kernel is
+          # meant to be built with clang. GCC >= 12 additionally rejects
+          # __always_inline functions that take variable argument lists
+          # (kernel/trace/bpf_trace.c: bpf_do_trace_printk).
+          if [ "${{ inputs.toolchain }}" = "clang" ]; then
+            echo "PATH=/usr/lib/llvm-14/bin:$PATH" >> "$GITHUB_ENV"
+            echo "MAKE_TOOLCHAIN=CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          else
+            echo "MAKE_TOOLCHAIN=CROSS_COMPILE=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          fi
+          clang --version | head -2 || true
+
+      - name: Configure kernel
+        run: |
+          set -e
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+
+          if [ -f ../assets/polaris-stock.config ]; then
+            # Exact .config extracted (IKCONFIG) from the proven-booting stock
+            # boot.img. Using it as the base guarantees every device-essential
+            # option matches stock (ANDROID_VENDOR_HOOKS, HZ=250,
+            # CMDLINE+ramoops_memreserve, EROFS, fingerprint/touch drivers...).
+            # The previous defconfig+fragments flow resolved ~240 options
+            # differently and the resulting kernel rebooted at the boot logo.
+            echo "using assets/polaris-stock.config as base"
+            mkdir -p out
+            cp ../assets/polaris-stock.config out/.config
+            if [ "${{ inputs.ramoops_test }}" = "true" ]; then
+              # Point the built-in pstore/ram driver at a fixed 4MB window just
+              # below the RAM top (0x1fd4a0000). Deliberately NO memmap=: that
+              # verb reserves the range early and killed the boot outright.
+              # The window stays ordinary RAM; the panic handler writes its
+              # record at panic time and a warm reset preserves it, so the next
+              # kernel booted with the same cmdline can read it back.
+              python3 - <<'PY'
+          import io
+          import re
+          p = "out/.config"
+          s = io.open(p, encoding="utf-8").read()
+          extra = " ramoops.mem_address=0x1fd000000 ramoops.mem_size=0x400000 ramoops.record_size=0x80000 ramoops.dump_oops=1"
+          m = re.search(r'^CONFIG_CMDLINE="(.*)"$', s, re.M)
+          assert m, "CONFIG_CMDLINE not found"
+          s = s[:m.start()] + 'CONFIG_CMDLINE="%s%s"' % (m.group(1), extra) + s[m.end():]
+          io.open(p, "w", encoding="utf-8", newline="\n").write(s)
+          print("ramoops cmdline appended:" + m.group(1) + extra)
+          PY
+            fi
+
+            # Only the KernelSU delta is layered on top.
+            printf '%s\n' \
+              'CONFIG_MODULES=y' \
+              'CONFIG_KPROBES=y' \
+              'CONFIG_KPROBE_EVENTS=y' \
+              'CONFIG_KRETPROBES=y' \
+              'CONFIG_EXT4_FS=y' \
+              'CONFIG_KALLSYMS=y' \
+              'CONFIG_KALLSYMS_ALL=y' \
+              'CONFIG_OVERLAY_FS=y' \
+              '# CONFIG_MODULE_SIG is not set' \
+              '# CONFIG_XDP_SOCKETS is not set' \
+              > /tmp/ksu_frag.config
+            if [ "${{ inputs.enable_ksu }}" = "true" ]; then
+              printf '%s\n' 'CONFIG_KSU=y' >> /tmp/ksu_frag.config
+            else
+              echo "KSU DISABLED for this run (isolation build)"
+              printf '%s\n' '# CONFIG_KSU is not set' >> /tmp/ksu_frag.config
+            fi
+            scripts/kconfig/merge_config.sh -O out -m \
+              out/.config /tmp/ksu_frag.config
+            make O=out ARCH=arm64 $MAKE_TOOLCHAIN olddefconfig
+          else
+            make O=out ARCH=arm64 $MAKE_TOOLCHAIN "${{ inputs.make_defconfig }}"
+
+            # Concatenate device fragments and feed them through the kconfig
+            # machinery so they are layered ON TOP of the defconfig.
+            # (scripts/kconfig/merge_config.sh replaces the base config here,
+            # which silently dropped CONFIG_MODULES and therefore KPROBES.)
+            FRAGS=""
+            for frag in vendor/xiaomi/sdm845-common.config vendor/xiaomi/polaris.config; do
+              if [ -f "arch/arm64/configs/$frag" ]; then
+                echo "caching fragment: $frag"
+                FRAGS="$FRAGS arch/arm64/configs/$frag"
+              fi
+            done
+
+            if [ -n "$FRAGS" ]; then
+              cat $FRAGS > /tmp/polaris_frag.config
+              scripts/kconfig/merge_config.sh -O out -m \
+                out/.config /tmp/polaris_frag.config
+              echo "fragments merged on top of defconfig"
+            fi
+
+            echo "=== after fragments ==="
+            grep -E '^CONFIG_(MODULES|KPROBES|ARCH_SDM845|MACH_XIAOMI)\b|^# CONFIG_(MODULES|KPROBES) ' out/.config || true
+
+            # KernelSU Kconfig: "depends on KPROBES && EXT4_FS"
+            #   KPROBES depends on MODULES && HAVE_KPROBES
+            # Force the whole chain, then resolve dependencies.
+            FORCE_CFG="ARCH_SDM845 MACH_XIAOMI MACH_XIAOMI_SDM845 MACH_XIAOMI_D5X MODULES KPROBES KPROBE_EVENTS EXT4_FS KSU KALLSYMS KALLSYMS_ALL OVERLAY_FS"
+
+            apply_force() {
+              for opt in $FORCE_CFG; do
+                ./scripts/config --file out/.config -e "$opt"
+              done
+              ./scripts/config --file out/.config -d MODULE_SIG
+            }
+
+            echo "=== before olddefconfig ==="
+            grep -E '^CONFIG_(MODULES|KPROBES|KSU)=|^# CONFIG_(MODULES|KPROBES|KSU) ' out/.config || true
+
+            apply_force
+            make O=out ARCH=arm64 $MAKE_TOOLCHAIN olddefconfig
+
+            echo "=== after olddefconfig ==="
+            grep -E '^CONFIG_(MODULES|KPROBES|KSU)=|^# CONFIG_(MODULES|KPROBES|KSU) ' out/.config || true
+
+            # If olddefconfig still considers KSU unresolvable, force once more
+            # and only regenerate headers (no dependency recomputation).
+            if ! grep -q '^CONFIG_KSU=y' out/.config; then
+              echo "::warning::CONFIG_KSU dropped by olddefconfig, forcing again"
+              apply_force
+              make O=out ARCH=arm64 $MAKE_TOOLCHAIN syncconfig || true
+            fi
+          fi
+
+          echo "=== debug: Kconfig injection ==="
+          grep -n 'kernelsu' drivers/Kconfig drivers/Makefile || true
+          ls -l drivers/kernelsu/Kconfig || true
+
+          echo "=== relevant config ==="
+          grep -E '^CONFIG_(KSU|KPROBES|KPROBE_EVENTS|KRETPROBES|EXT4_FS|KALLSYMS|KALLSYMS_ALL|OVERLAY_FS|MODULES|HZ|ANDROID_VENDOR_HOOKS)=|^# CONFIG_(KPROBES|KSU|MODULES) ' out/.config || true
+
+          grep -q '^CONFIG_KPROBES=y' out/.config || { echo "::error::CONFIG_KPROBES not enabled"; exit 1; }
+          if [ "${{ inputs.enable_ksu }}" = "true" ]; then
+            grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
+          fi
+
+      - name: Compile KernelSU objects only (fast feedback)
+        if: inputs.enable_ksu == 'true'
+        run: |
+          set -eo pipefail
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+          # Build just the driver so KernelSU API mismatches surface in minutes
+          # instead of at the end of a full kernel build. SELinux first: its
+          # generated headers (flask.h, av_permissions.h) are needed by the
+          # KernelSU sources that include selinux headers.
+          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN \
+            security/selinux/ 2>&1 | tail -5
+          # Full log to file: objdump DWARF warnings would flood any tail window
+          # and hide the real compile error.
+          set +e
+          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN \
+            drivers/kernelsu/ > /tmp/ksu_build.log 2>&1
+          rc=$?
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "::error::KernelSU compile failed, error context:"
+            grep -v 'objdump' /tmp/ksu_build.log | grep -iE -C4 'error|undefined reference|implicit declaration' | head -120
+            exit $rc
+          fi
+          echo "KernelSU objects compiled OK"
+          grep -v 'objdump' /tmp/ksu_build.log | tail -20
+
+      - name: Build kernel image
+        run: |
+          set -e
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+
+          echo "toolchain args: $MAKE_TOOLCHAIN"
+          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN Image.gz 2>&1 | tee build.log
+
+          ls -la out/arch/arm64/boot/Image.gz
+          echo "KERNEL_BYTES=$(stat -c %s out/arch/arm64/boot/Image.gz)" >> "$GITHUB_ENV"
+
+      - name: Repack boot image (stock header + ramdisk + DTB)
+        run: |
+          set -e
+          python3 scripts/repack_boot.py \
+            --kernel kernel/out/arch/arm64/boot/Image.gz \
+            --out polaris-boot-ksu-latest.img
+          ls -l polaris-boot-ksu-latest.img
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-ksu-latest-${{ github.run_number }}
+          path: |
+            polaris-boot-ksu-latest.img
+            kernel/out/arch/arm64/boot/Image.gz
+            kernel/out/.config
+            kernel/build.log
+          if-no-files-found: warn
+
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          NOTES="polaris 4.19.325 + KernelSU (official)
+          kernel: ${{ inputs.kernel_repo }} @ ${{ inputs.kernel_branch }} (${KERNEL_SHA})
+          sukisu: ${KSU_DESC} (${KSU_SHA})
+          toolchain: ${{ inputs.toolchain }}"
+          gh release create "$TAG" polaris-boot-ksu-latest.img \
+            --title "$TAG" --notes "$NOTES" || true
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
