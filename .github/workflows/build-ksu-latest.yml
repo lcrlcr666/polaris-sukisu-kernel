@@ -259,7 +259,16 @@ jobs:
           comment_call() {
             sed -i -E "s/^([[:space:]]*)$1\(\);/\1\/* bisect:$1 disabled *\//" "$INITC"
           }
+          MGRC=drivers/kernelsu/hook/syscall_hook_manager.c
           case "$BISECT" in
+            mi1)
+              # skip only the regfunc kretprobes (leaves tracepoint registration intact)
+              sed -i -E 's@^([[:space:]]*)(syscall_(un)?regfunc_rp = init_kretprobe.*)$@\1/* bisect:kretprobe */@' "$MGRC"
+              ;;
+            mi3)
+              # skip only the sys_enter tracepoint registration (keeps kretprobes)
+              sed -i -E 's@^([[:space:]]*)(ret = register_trace_prio_sys_enter.*)$@\1/* bisect:tracepoint */@' "$MGRC"
+              ;;
             list:*)
               for f in $(echo "${BISECT#list:}" | tr ',' ' '); do
                 comment_call "$f"
@@ -292,6 +301,8 @@ jobs:
           if [ "$BISECT" != "none" ]; then
             echo "--- bisected init.c (disabled calls) ---"
             grep -n 'bisect' "$INITC" || true
+            echo "--- bisected syscall_hook_manager.c ---"
+            grep -n 'bisect' "$MGRC" || true
           fi
 
           echo "--- drivers/Makefile tail ---"
