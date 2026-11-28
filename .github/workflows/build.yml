@@ -279,19 +279,19 @@ jobs:
             cp ../assets/polaris-stock.config out/.config
 
             # Only the SukiSU delta is layered on top.
-            cat > /tmp/ksu_frag.config <<'EOF'
-CONFIG_MODULES=y
-CONFIG_KPROBES=y
-CONFIG_KPROBE_EVENTS=y
-CONFIG_KRETPROBES=y
-CONFIG_EXT4_FS=y
-CONFIG_KALLSYMS=y
-CONFIG_KALLSYMS_ALL=y
-CONFIG_OVERLAY_FS=y
-CONFIG_KSU=y
-CONFIG_KSU_MANUAL_SU=y
-# CONFIG_MODULE_SIG is not set
-EOF
+            printf '%s\n' \
+              'CONFIG_MODULES=y' \
+              'CONFIG_KPROBES=y' \
+              'CONFIG_KPROBE_EVENTS=y' \
+              'CONFIG_KRETPROBES=y' \
+              'CONFIG_EXT4_FS=y' \
+              'CONFIG_KALLSYMS=y' \
+              'CONFIG_KALLSYMS_ALL=y' \
+              'CONFIG_OVERLAY_FS=y' \
+              'CONFIG_KSU=y' \
+              'CONFIG_KSU_MANUAL_SU=y' \
+              '# CONFIG_MODULE_SIG is not set' \
+              > /tmp/ksu_frag.config
             scripts/kconfig/merge_config.sh -O out -m \
               out/.config /tmp/ksu_frag.config
             make O=out ARCH=arm64 $MAKE_TOOLCHAIN olddefconfig
