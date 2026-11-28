@@ -236,7 +236,18 @@ jobs:
             echo "::error::kernel has struct selinux_policy; expected pre-5.0 layout"; exit 1
           fi
           echo 'ccflags-y += -DKSU_COMPAT_HAS_SELINUX_STATE' >> drivers/kernelsu/Makefile
-          tail -3 drivers/kernelsu/Makefile
+
+          # Same story for current_sid(): the kernel's own objsec.h already
+          # provides it before 5.10, and selinux.c only defines its local copy
+          # when this macro is absent. Without it the build stops on a
+          # redefinition of current_sid.
+          if grep -qs 'u32 current_sid' security/selinux/include/objsec.h; then
+            echo "kernel objsec.h provides current_sid, suppressing KernelSU's copy"
+            echo 'ccflags-y += -DKSU_COMPAT_HAS_CURRENT_SID' >> drivers/kernelsu/Makefile
+          else
+            echo "::error::kernel objsec.h has no current_sid; revisit the graft"; exit 1
+          fi
+          tail -4 drivers/kernelsu/Makefile
 
       - name: Configure kernel
         run: |
