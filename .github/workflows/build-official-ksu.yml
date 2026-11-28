@@ -1,24 +1,25 @@
 name: build-polaris-official-ksu
 
-# Official KernelSU (tiann/KernelSU) v1.0.5 for polaris / sdm845 / 4.19.
+# Official KernelSU (tiann/KernelSU) v0.9.5 for polaris / sdm845 / 4.19.
 #
-# Why v1.0.5 and not SukiSU-Ultra or KernelSU main:
+# Why v0.9.5 and not SukiSU-Ultra, KernelSU main, or v1.0.x:
 #   * SukiSU-Ultra and KernelSU main share the same arm64 hook layer, which
 #     patches the read-only syscall table through the fixmap and walks page
 #     tables by hand (hook/arm64/patch_memory.c, byte-identical in both).
 #     On this kernel every full build died at the first boot screen while
 #     builds with any single init group disabled booted, so that layer is the
 #     prime suspect.
-#   * v1.0.5 is the legacy single-tree layout: kprobe-based hooks only, no
-#     syscall-table patching, and its selinux/rules.c + sepolicy.c are written
-#     for the flex_array era SELinux that this 4.19 tree still uses.
-#   * v1.0.5's kernel Makefile builds in-tree (obj-$(CONFIG_KSU) += kernelsu.o),
-#     so no source rewriting is needed to graft it in.
+#   * v1.0.x is also out: its selinux/rules.c only knows 5.10+ (selinux_state
+#     .policy) and pre-4.19 (global policydb), and this kernel is neither.
+#   * v0.9.5 predates all of that. Its rules.c carries the third tier for
+#     4.19-5.9 (selinux_state.ss->policydb), its sepolicy.c is written against
+#     flex_array, and its hooks are kprobes on prctl/renameat only -- no
+#     syscall table patching anywhere in the tree.
 #
-# ksud is NOT embedded: embed_ksud.c in v1.0.5 is an unreferenced stub, and the
+# ksud is NOT embedded: embed_ksud.c in v0.9.5 is an unreferenced stub, and the
 # manager APK ships ksud as lib/arm64-v8a/libksud.so, which it installs to
 # /data/adb/ksu/bin/ksud itself. Install the matching manager APK:
-#   https://github.com/tiann/KernelSU/releases/download/v1.0.5/KernelSU_v1.0.5_12081-release.apk
+#   https://github.com/tiann/KernelSU/releases/download/v0.9.5/KernelSU_v0.9.5_11872-release.apk
 
 on:
   workflow_dispatch:
@@ -34,11 +35,11 @@ on:
       ksu_ref:
         description: Official KernelSU tag/branch (legacy layout expected)
         required: false
-        default: v1.0.5
+        default: v0.9.5
       ksu_version_code:
-        description: KSU_VERSION to compile in (must match the manager APK version code)
+        description: KSU_VERSION to compile in (must match the manager APK version code (v0.9.5 = 11872))
         required: false
-        default: "12081"
+        default: "11872"
       toolchain:
         description: Toolchain (clang or gcc)
         required: false
@@ -155,6 +156,20 @@ jobs:
             grep -rl 'MODULE_IMPORT_NS' drivers/kernelsu | while read -r f; do
               sed -i -E 's@^MODULE_IMPORT_NS\((.*)\);.*$@/* MODULE_IMPORT_NS(\1): not available on this kernel */@' "$f"
             done
+          fi
+
+          # v0.9.5's selinux/rules.c has three tiers: 5.10+ (selinux_state
+          # .policy), 4.19-5.9 (selinux_state.ss->policydb, selected by
+          # KSU_COMPAT_HAS_SELINUX_STATE, which the integrator must supply), and
+          # pre-4.19 (global policydb). This kernel has struct selinux_state
+          # but no policy_mutex, i.e. exactly the middle tier, so the macro has
+          # to be defined or rules.c falls through to the removed global.
+          if grep -qs 'struct selinux_state' security/selinux/include/security.h; then
+            echo "kernel has struct selinux_state, selecting the ss->policydb tier"
+            echo 'ccflags-y += -DKSU_COMPAT_HAS_SELINUX_STATE' >> drivers/kernelsu/Makefile
+            tail -2 drivers/kernelsu/Makefile
+          else
+            echo "::error::kernel has no struct selinux_state; v0.9.5 tier unknown"; exit 1
           fi
 
           grep -q 'kernelsu' drivers/Makefile || \
