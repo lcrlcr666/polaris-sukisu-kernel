@@ -19,6 +19,10 @@ on:
         description: Toolchain (clang or gcc)
         required: false
         default: clang
+      enable_ksu:
+        description: Integrate SukiSU-Ultra (false = plain kernel for boot isolation)
+        required: false
+        default: "true"
       make_defconfig:
         description: Base defconfig
         required: false
@@ -93,6 +97,7 @@ jobs:
           echo "OK: polaris configs present"
 
       - name: Fetch SukiSU-Ultra
+        if: inputs.enable_ksu == 'true'
         run: |
           set -e
           git clone --depth=1 -b "${{ inputs.sukisu_ref }}" \
@@ -104,6 +109,7 @@ jobs:
           test -d kernel/core || { echo "::error::SukiSU kernel/ layout unexpected"; exit 1; }
 
       - name: Integrate SukiSU into kernel tree
+        if: inputs.enable_ksu == 'true'
         run: |
           set -e
           cd kernel
@@ -288,11 +294,15 @@ jobs:
               'CONFIG_KALLSYMS=y' \
               'CONFIG_KALLSYMS_ALL=y' \
               'CONFIG_OVERLAY_FS=y' \
-              'CONFIG_KSU=y' \
-              'CONFIG_KSU_MANUAL_SU=y' \
               '# CONFIG_MODULE_SIG is not set' \
               '# CONFIG_XDP_SOCKETS is not set' \
               > /tmp/ksu_frag.config
+            if [ "${{ inputs.enable_ksu }}" = "true" ]; then
+              printf '%s\n' 'CONFIG_KSU=y' 'CONFIG_KSU_MANUAL_SU=y' >> /tmp/ksu_frag.config
+            else
+              echo "KSU DISABLED for this run (isolation build)"
+              printf '%s\n' '# CONFIG_KSU is not set' >> /tmp/ksu_frag.config
+            fi
             scripts/kconfig/merge_config.sh -O out -m \
               out/.config /tmp/ksu_frag.config
             make O=out ARCH=arm64 $MAKE_TOOLCHAIN olddefconfig
@@ -358,10 +368,13 @@ jobs:
           echo "=== relevant config ==="
           grep -E '^CONFIG_(KSU|KSU_MANUAL_SU|KPROBES|KPROBE_EVENTS|KRETPROBES|EXT4_FS|KALLSYMS|KALLSYMS_ALL|OVERLAY_FS|MODULES|HZ|ANDROID_VENDOR_HOOKS)=|^# CONFIG_(KPROBES|KSU|MODULES) ' out/.config || true
 
-          grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
           grep -q '^CONFIG_KPROBES=y' out/.config || { echo "::error::CONFIG_KPROBES not enabled"; exit 1; }
+          if [ "${{ inputs.enable_ksu }}" = "true" ]; then
+            grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
+          fi
 
       - name: Compile SukiSU objects only (fast feedback)
+        if: inputs.enable_ksu == 'true'
         run: |
           set -eo pipefail
           cd kernel
