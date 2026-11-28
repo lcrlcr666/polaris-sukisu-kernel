@@ -24,7 +24,7 @@ on:
         required: false
         default: "true"
       ksu_bisect:
-        description: "Boot bisect: disable one KSU init group (none/g1_selinux/g2_syscall/g3_runtime)"
+        description: "Boot bisect: disable KSU init call(s): none/g1_selinux/g2_syscall/g3_runtime/all/list:fn1,fn2"
         required: false
         default: "none"
       ramoops_test:
@@ -260,6 +260,11 @@ jobs:
             sed -i -E "s/^([[:space:]]*)$1\(\);/\1\/* bisect:$1 disabled *\//" "$INITC"
           }
           case "$BISECT" in
+            list:*)
+              for f in $(echo "${BISECT#list:}" | tr ',' ' '); do
+                comment_call "$f"
+              done
+              ;;
             g1_selinux)
               for f in ksu_lsm_hook_init ksu_selinux_hide_init; do
                 comment_call "$f"
