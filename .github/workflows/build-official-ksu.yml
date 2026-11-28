@@ -1,0 +1,314 @@
+name: build-polaris-official-ksu
+
+# Official KernelSU (tiann/KernelSU) v1.0.5 for polaris / sdm845 / 4.19.
+#
+# Why v1.0.5 and not SukiSU-Ultra or KernelSU main:
+#   * SukiSU-Ultra and KernelSU main share the same arm64 hook layer, which
+#     patches the read-only syscall table through the fixmap and walks page
+#     tables by hand (hook/arm64/patch_memory.c, byte-identical in both).
+#     On this kernel every full build died at the first boot screen while
+#     builds with any single init group disabled booted, so that layer is the
+#     prime suspect.
+#   * v1.0.5 is the legacy single-tree layout: kprobe-based hooks only, no
+#     syscall-table patching, and its selinux/rules.c + sepolicy.c are written
+#     for the flex_array era SELinux that this 4.19 tree still uses.
+#   * v1.0.5's kernel Makefile builds in-tree (obj-$(CONFIG_KSU) += kernelsu.o),
+#     so no source rewriting is needed to graft it in.
+#
+# ksud is NOT embedded: embed_ksud.c in v1.0.5 is an unreferenced stub, and the
+# manager APK ships ksud as lib/arm64-v8a/libksud.so, which it installs to
+# /data/adb/ksu/bin/ksud itself. Install the matching manager APK:
+#   https://github.com/tiann/KernelSU/releases/download/v1.0.5/KernelSU_v1.0.5_12081-release.apk
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: Kernel source repository
+        required: false
+        default: https://github.com/duckyduckG/android_kernel_xiaomi_sdm845_419.git
+      kernel_branch:
+        description: Kernel branch (must be 4.19.325)
+        required: false
+        default: perf
+      ksu_ref:
+        description: Official KernelSU tag/branch (legacy layout expected)
+        required: false
+        default: v1.0.5
+      ksu_version_code:
+        description: KSU_VERSION to compile in (must match the manager APK version code)
+        required: false
+        default: "12081"
+      toolchain:
+        description: Toolchain (clang or gcc)
+        required: false
+        default: clang
+      enable_ksu:
+        description: Integrate KernelSU (false = plain kernel for boot isolation)
+        required: false
+        default: "true"
+      techpack_repo:
+        description: techpack source repository (provides techpack/mi845)
+        required: false
+        default: https://github.com/duckyduckG/kernel_techpack_mi845_419.git
+      techpack_branch:
+        description: techpack branch
+        required: false
+        default: main
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev lz4 xz-utils zstd cpio \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            clang lld llvm \
+            python3 git curl ca-certificates zip unzip
+
+      - name: Clone kernel source
+        run: |
+          set -e
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
+            "${{ inputs.kernel_repo }}" kernel
+          cd kernel
+          echo "KERNEL_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          head -5 Makefile
+
+      - name: Clone techpack source (techpack/mi845)
+        run: |
+          set -e
+          git clone --depth=1 -b "${{ inputs.techpack_branch }}" \
+            "${{ inputs.techpack_repo }}" techpack_src || \
+          git clone "${{ inputs.techpack_repo }}" techpack_src
+          test -f techpack_src/Kconfig || { echo "::error::techpack Kconfig missing"; exit 1; }
+          rm -rf kernel/techpack/mi845
+          mkdir -p kernel/techpack/mi845
+          cp -a techpack_src/. kernel/techpack/mi845/
+          echo "--- techpack/mi845 ---"
+          ls kernel/techpack/mi845 | head
+
+      - name: Verify polaris support present
+        run: |
+          set -e
+          cd kernel
+          test -f arch/arm64/configs/vendor/sdm845-perf_defconfig \
+            || { echo "::error::missing base defconfig"; exit 1; }
+          test -f arch/arm64/configs/vendor/xiaomi/polaris.config \
+            || { echo "::error::missing polaris.config"; exit 1; }
+          echo "OK: polaris configs present"
+
+      - name: Fetch official KernelSU
+        if: inputs.enable_ksu == 'true'
+        run: |
+          set -e
+          git clone --depth=1 -b "${{ inputs.ksu_ref }}" \
+            https://github.com/tiann/KernelSU.git ksu-src || \
+          git clone https://github.com/tiann/KernelSU.git ksu-src
+          cd ksu-src
+          echo "KSU_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "KSU_DESC=$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          # Legacy layout marker: the flat file set only exists up to v1.0.x.
+          test -f kernel/core_hook.c || {
+            echo "::error::${{ inputs.ksu_ref }} is not the legacy layout (no kernel/core_hook.c)"; exit 1; }
+          test -f kernel/Kconfig || { echo "::error::kernel/Kconfig missing"; exit 1; }
+          echo "--- legacy layout confirmed ---"
+          ls kernel | head -20
+
+      - name: Integrate KernelSU into kernel tree
+        if: inputs.enable_ksu == 'true'
+        run: |
+          set -e
+          cd kernel
+          KERNEL=.
+          KSU="$GITHUB_WORKSPACE/ksu-src"
+
+          rm -rf drivers/kernelsu
+          cp -a "$KSU/kernel" drivers/kernelsu
+
+          # The Makefile only learns KSU_VERSION from git when drivers/kernelsu
+          # sits next to a .git directory. In-tree there is none, so it falls
+          # back to the hardcoded 16 and the manager rejects the kernel.
+          grep -q 'DKSU_VERSION=16' drivers/kernelsu/Makefile || {
+            echo "::error::expected KSU_VERSION fallback not found"; exit 1; }
+          sed -i "s/-DKSU_VERSION=16/-DKSU_VERSION=${{ inputs.ksu_version_code }}/" \
+            drivers/kernelsu/Makefile
+          grep -n 'DKSU_VERSION' drivers/kernelsu/Makefile
+
+          # MODULE_IMPORT_NS() only exists since 5.4; on 4.19 the macro is
+          # undefined and the namespace token becomes a syntax error.
+          if ! grep -qs 'define MODULE_IMPORT_NS' "$KERNEL/include/linux/module.h"; then
+            echo "kernel has no MODULE_IMPORT_NS, stripping it from KernelSU"
+            grep -rl 'MODULE_IMPORT_NS' drivers/kernelsu | while read -r f; do
+              sed -i -E 's@^MODULE_IMPORT_NS\((.*)\);.*$@/* MODULE_IMPORT_NS(\1): not available on this kernel */@' "$f"
+            done
+          fi
+
+          grep -q 'kernelsu' drivers/Makefile || \
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          echo "--- drivers/Makefile tail ---"
+          tail -3 drivers/Makefile
+          echo "--- drivers/Kconfig tail ---"
+          tail -4 drivers/Kconfig
+          echo "--- kernelsu ---"
+          ls drivers/kernelsu | head
+
+      - name: Prepare toolchain
+        run: |
+          set -e
+          if [ "${{ inputs.toolchain }}" = "clang" ]; then
+            echo "PATH=/usr/lib/llvm-14/bin:$PATH" >> "$GITHUB_ENV"
+            echo "MAKE_TOOLCHAIN=CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          else
+            echo "MAKE_TOOLCHAIN=CROSS_COMPILE=aarch64-linux-gnu-" >> "$GITHUB_ENV"
+          fi
+          clang --version | head -2 || true
+
+      - name: Configure kernel
+        run: |
+          set -e
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+
+          if [ -f ../assets/polaris-stock.config ]; then
+            # Exact .config extracted (IKCONFIG) from the proven-booting stock
+            # boot.img. Every device-essential option already matches stock;
+            # this is the only base known to boot on this device.
+            echo "using assets/polaris-stock.config as base"
+            mkdir -p out
+            cp ../assets/polaris-stock.config out/.config
+
+            printf '%s\n' \
+              'CONFIG_MODULES=y' \
+              'CONFIG_KPROBES=y' \
+              'CONFIG_KPROBE_EVENTS=y' \
+              'CONFIG_KRETPROBES=y' \
+              'CONFIG_EXT4_FS=y' \
+              'CONFIG_KALLSYMS=y' \
+              'CONFIG_KALLSYMS_ALL=y' \
+              'CONFIG_OVERLAY_FS=y' \
+              'CONFIG_KSU=y' \
+              '# CONFIG_MODULE_SIG is not set' \
+              '# CONFIG_XDP_SOCKETS is not set' \
+              > /tmp/ksu_frag.config
+            if [ "${{ inputs.enable_ksu }}" != "true" ]; then
+              echo "KSU DISABLED for this run (isolation build)"
+              sed -i 's/^CONFIG_KSU=y$/# CONFIG_KSU is not set/' /tmp/ksu_frag.config
+            fi
+            scripts/kconfig/merge_config.sh -O out -m out/.config /tmp/ksu_frag.config
+            make O=out ARCH=arm64 $MAKE_TOOLCHAIN olddefconfig
+          else
+            echo "::error::assets/polaris-stock.config missing"; exit 1
+          fi
+
+          echo "=== relevant config ==="
+          grep -E '^CONFIG_(KSU|KPROBES|KPROBE_EVENTS|KRETPROBES|EXT4_FS|KALLSYMS|KALLSYMS_ALL|OVERLAY_FS|MODULES|HZ|ANDROID_VENDOR_HOOKS)=|^# CONFIG_(KPROBES|KSU|MODULES) ' out/.config || true
+
+          grep -q '^CONFIG_KPROBES=y' out/.config || { echo "::error::CONFIG_KPROBES not enabled"; exit 1; }
+          grep -q '^CONFIG_OVERLAY_FS=y' out/.config || { echo "::error::CONFIG_OVERLAY_FS not enabled (KSU depends on it)"; exit 1; }
+          if [ "${{ inputs.enable_ksu }}" = "true" ]; then
+            grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
+          fi
+
+      - name: Compile KernelSU objects only (fast feedback)
+        if: inputs.enable_ksu == 'true'
+        run: |
+          set -eo pipefail
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+          # Generated selinux headers (flask.h, av_permissions.h) are included
+          # by the KernelSU selinux sources, so build that subtree first.
+          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN security/selinux/ 2>&1 | tail -5
+          set +e
+          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN drivers/kernelsu/ > /tmp/ksu_build.log 2>&1
+          rc=$?
+          set -e
+          if [ $rc -ne 0 ]; then
+            echo "::error::KernelSU compile failed, error context:"
+            grep -v 'objdump' /tmp/ksu_build.log | grep -iE -C4 'error|undefined reference|implicit declaration' | head -150
+            exit $rc
+          fi
+          echo "KernelSU objects compiled OK"
+          grep -v 'objdump' /tmp/ksu_build.log | tail -20
+
+      - name: Build kernel image
+        run: |
+          set -e
+          cd kernel
+          export ARCH=arm64 SUBARCH=arm64
+          echo "toolchain args: $MAKE_TOOLCHAIN"
+          make -j"$(nproc)" O=out ARCH=arm64 $MAKE_TOOLCHAIN Image.gz 2>&1 | tee build.log
+          ls -la out/arch/arm64/boot/Image.gz
+          echo "KERNEL_BYTES=$(stat -c %s out/arch/arm64/boot/Image.gz)" >> "$GITHUB_ENV"
+
+      - name: Repack boot image (stock header + ramdisk + DTB)
+        run: |
+          set -e
+          python3 scripts/repack_boot.py \
+            --kernel kernel/out/arch/arm64/boot/Image.gz \
+            --out polaris-boot-ksu-official.img
+          ls -l polaris-boot-ksu-official.img
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-ksu-official-${{ github.run_number }}
+          path: |
+            polaris-boot-ksu-official.img
+            kernel/out/arch/arm64/boot/Image.gz
+            kernel/out/.config
+            kernel/build.log
+          if-no-files-found: warn
+
+      - name: Upload manager APK
+        if: always()
+        run: |
+          set -e
+          curl -sL --retry 3 -o KernelSU-manager.apk \
+            "https://github.com/tiann/KernelSU/releases/download/${{ inputs.ksu_ref }}/KernelSU_${{ inputs.ksu_ref }}_${{ inputs.ksu_version_code }}-release.apk" \
+            || echo "::warning::manager APK download failed, fetch it manually"
+          ls -l KernelSU-manager.apk || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ksu-manager-apk-${{ github.run_number }}
+          path: KernelSU-manager.apk
+          if-no-files-found: ignore
+
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="ksu-${GITHUB_RUN_NUMBER}"
+          NOTES="polaris 4.19.325 + official KernelSU
+          kernel: ${{ inputs.kernel_repo }} @ ${{ inputs.kernel_branch }} (${KERNEL_SHA})
+          kernelsu: ${KSU_DESC} (${KSU_SHA})
+          KSU_VERSION: ${{ inputs.ksu_version_code }}
+          toolchain: ${{ inputs.toolchain }}
+
+          Install the matching manager APK, then open it once so it can place
+          ksud at /data/adb/ksu/bin/ksud."
+          gh release create "$TAG" polaris-boot-ksu-official.img \
+            --title "$TAG" --notes "$NOTES" || true
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
