@@ -267,67 +267,95 @@ jobs:
           cd kernel
           export ARCH=arm64 SUBARCH=arm64
 
-          make O=out ARCH=arm64 $MAKE_TOOLCHAIN "${{ inputs.make_defconfig }}"
+          if [ -f ../assets/polaris-stock.config ]; then
+            # Exact .config extracted (IKCONFIG) from the proven-booting stock
+            # boot.img. Using it as the base guarantees every device-essential
+            # option matches stock (ANDROID_VENDOR_HOOKS, HZ=250,
+            # CMDLINE+ramoops_memreserve, EROFS, fingerprint/touch drivers...).
+            # The previous defconfig+fragments flow resolved ~240 options
+            # differently and the resulting kernel rebooted at the boot logo.
+            echo "using assets/polaris-stock.config as base"
+            mkdir -p out
+            cp ../assets/polaris-stock.config out/.config
 
-          # Concatenate device fragments and feed them through the kconfig
-          # machinery so they are layered ON TOP of the defconfig.
-          # (scripts/kconfig/merge_config.sh replaces the base config here,
-          # which silently dropped CONFIG_MODULES and therefore KPROBES.)
-          FRAGS=""
-          for frag in vendor/xiaomi/sdm845-common.config vendor/xiaomi/polaris.config; do
-            if [ -f "arch/arm64/configs/$frag" ]; then
-              echo "caching fragment: $frag"
-              FRAGS="$FRAGS arch/arm64/configs/$frag"
-            fi
-          done
-
-          if [ -n "$FRAGS" ]; then
-            cat $FRAGS > /tmp/polaris_frag.config
+            # Only the SukiSU delta is layered on top.
+            cat > /tmp/ksu_frag.config <<'EOF'
+CONFIG_MODULES=y
+CONFIG_KPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_KRETPROBES=y
+CONFIG_EXT4_FS=y
+CONFIG_KALLSYMS=y
+CONFIG_KALLSYMS_ALL=y
+CONFIG_OVERLAY_FS=y
+CONFIG_KSU=y
+CONFIG_KSU_MANUAL_SU=y
+# CONFIG_MODULE_SIG is not set
+EOF
             scripts/kconfig/merge_config.sh -O out -m \
-              out/.config /tmp/polaris_frag.config
-            echo "fragments merged on top of defconfig"
-          fi
+              out/.config /tmp/ksu_frag.config
+            make O=out ARCH=arm64 $MAKE_TOOLCHAIN olddefconfig
+          else
+            make O=out ARCH=arm64 $MAKE_TOOLCHAIN "${{ inputs.make_defconfig }}"
 
-          echo "=== after fragments ==="
-          grep -E '^CONFIG_(MODULES|KPROBES|ARCH_SDM845|MACH_XIAOMI)\b|^# CONFIG_(MODULES|KPROBES) ' out/.config || true
-
-          # SukiSU Kconfig: "depends on KPROBES && EXT4_FS"
-          #   KPROBES depends on MODULES && HAVE_KPROBES
-          # Force the whole chain, then resolve dependencies.
-          FORCE_CFG="ARCH_SDM845 MACH_XIAOMI MACH_XIAOMI_SDM845 MACH_XIAOMI_D5X MODULES KPROBES KPROBE_EVENTS EXT4_FS KSU KALLSYMS KALLSYMS_ALL OVERLAY_FS"
-
-          apply_force() {
-            for opt in $FORCE_CFG; do
-              ./scripts/config --file out/.config -e "$opt"
+            # Concatenate device fragments and feed them through the kconfig
+            # machinery so they are layered ON TOP of the defconfig.
+            # (scripts/kconfig/merge_config.sh replaces the base config here,
+            # which silently dropped CONFIG_MODULES and therefore KPROBES.)
+            FRAGS=""
+            for frag in vendor/xiaomi/sdm845-common.config vendor/xiaomi/polaris.config; do
+              if [ -f "arch/arm64/configs/$frag" ]; then
+                echo "caching fragment: $frag"
+                FRAGS="$FRAGS arch/arm64/configs/$frag"
+              fi
             done
-            ./scripts/config --file out/.config -d MODULE_SIG
-          }
 
-          echo "=== before olddefconfig ==="
-          grep -E '^CONFIG_(MODULES|KPROBES|KSU)=|^# CONFIG_(MODULES|KPROBES|KSU) ' out/.config || true
+            if [ -n "$FRAGS" ]; then
+              cat $FRAGS > /tmp/polaris_frag.config
+              scripts/kconfig/merge_config.sh -O out -m \
+                out/.config /tmp/polaris_frag.config
+              echo "fragments merged on top of defconfig"
+            fi
 
-          apply_force
-          make O=out ARCH=arm64 $MAKE_TOOLCHAIN olddefconfig
+            echo "=== after fragments ==="
+            grep -E '^CONFIG_(MODULES|KPROBES|ARCH_SDM845|MACH_XIAOMI)\b|^# CONFIG_(MODULES|KPROBES) ' out/.config || true
 
-          echo "=== after olddefconfig ==="
-          grep -E '^CONFIG_(MODULES|KPROBES|KSU)=|^# CONFIG_(MODULES|KPROBES|KSU) ' out/.config || true
+            # SukiSU Kconfig: "depends on KPROBES && EXT4_FS"
+            #   KPROBES depends on MODULES && HAVE_KPROBES
+            # Force the whole chain, then resolve dependencies.
+            FORCE_CFG="ARCH_SDM845 MACH_XIAOMI MACH_XIAOMI_SDM845 MACH_XIAOMI_D5X MODULES KPROBES KPROBE_EVENTS EXT4_FS KSU KALLSYMS KALLSYMS_ALL OVERLAY_FS"
 
-          # If olddefconfig still considers KSU unresolvable, force once more
-          # and only regenerate headers (no dependency recomputation).
-          if ! grep -q '^CONFIG_KSU=y' out/.config; then
-            echo "::warning::CONFIG_KSU dropped by olddefconfig, forcing again"
+            apply_force() {
+              for opt in $FORCE_CFG; do
+                ./scripts/config --file out/.config -e "$opt"
+              done
+              ./scripts/config --file out/.config -d MODULE_SIG
+            }
+
+            echo "=== before olddefconfig ==="
+            grep -E '^CONFIG_(MODULES|KPROBES|KSU)=|^# CONFIG_(MODULES|KPROBES|KSU) ' out/.config || true
+
             apply_force
-            make O=out ARCH=arm64 $MAKE_TOOLCHAIN syncconfig || true
+            make O=out ARCH=arm64 $MAKE_TOOLCHAIN olddefconfig
+
+            echo "=== after olddefconfig ==="
+            grep -E '^CONFIG_(MODULES|KPROBES|KSU)=|^# CONFIG_(MODULES|KPROBES|KSU) ' out/.config || true
+
+            # If olddefconfig still considers KSU unresolvable, force once more
+            # and only regenerate headers (no dependency recomputation).
+            if ! grep -q '^CONFIG_KSU=y' out/.config; then
+              echo "::warning::CONFIG_KSU dropped by olddefconfig, forcing again"
+              apply_force
+              make O=out ARCH=arm64 $MAKE_TOOLCHAIN syncconfig || true
+            fi
           fi
 
           echo "=== debug: Kconfig injection ==="
           grep -n 'kernelsu' drivers/Kconfig drivers/Makefile || true
           ls -l drivers/kernelsu/Kconfig || true
-          echo "=== debug: kconfig knows KSU? ==="
-          make O=out ARCH=arm64 $MAKE_TOOLCHAIN listnewconfig 2>&1 | grep -i -E 'ksu|kprobe' || echo "(no KSU/KPROBE in listnewconfig)"
 
           echo "=== relevant config ==="
-          grep -E '^CONFIG_(KSU|KPROBES|KPROBE_EVENTS|EXT4_FS|KALLSYMS|KALLSYMS_ALL|OVERLAY_FS|MODULES)=|^# CONFIG_(KPROBES|KSU|MODULES) ' out/.config || true
+          grep -E '^CONFIG_(KSU|KSU_MANUAL_SU|KPROBES|KPROBE_EVENTS|KRETPROBES|EXT4_FS|KALLSYMS|KALLSYMS_ALL|OVERLAY_FS|MODULES|HZ|ANDROID_VENDOR_HOOKS)=|^# CONFIG_(KPROBES|KSU|MODULES) ' out/.config || true
 
           grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
           grep -q '^CONFIG_KPROBES=y' out/.config || { echo "::error::CONFIG_KPROBES not enabled"; exit 1; }
