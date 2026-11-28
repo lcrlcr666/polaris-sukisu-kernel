@@ -261,6 +261,18 @@ jobs:
           }
           MGRC=drivers/kernelsu/hook/syscall_hook_manager.c
           case "$BISECT" in
+            hook0)
+              # tracepoint stays registered, but no hook handlers -> nothing is redirected
+              sed -i -E '/ksu_register_syscall_hook\(__NR_/s@^([[:space:]]*)@\1/* bisect: */@' "$MGRC"
+              ;;
+            hook3)
+              # keep only setresuid hooked (stat/faccessat/execve handlers off)
+              sed -i -E '/ksu_register_syscall_hook\(__NR_(execve|execveat|newfstatat|faccessat)/s@^([[:space:]]*)@\1/* bisect: */@' "$MGRC"
+              ;;
+            hook4)
+              # keep stat/faccessat, drop execve/execveat + setresuid
+              sed -i -E '/ksu_register_syscall_hook\(__NR_(execve|execveat|setresuid)/s@^([[:space:]]*)@\1/* bisect: */@' "$MGRC"
+              ;;
             mi1)
               # skip only the regfunc kretprobes (leaves tracepoint registration intact)
               sed -i -E 's@^([[:space:]]*)(syscall_(un)?regfunc_rp = init_kretprobe.*)$@\1/* bisect:kretprobe */@' "$MGRC"
