@@ -223,7 +223,7 @@ jobs:
           # (KernelSU v0.9.5), and selinux_hide degrades to stubs.
           if ! grep -qs 'policy_mutex' "$KERNEL/security/selinux/include/security.h"; then
             echo "kernel selinux has no selinux_policy, backporting rules/sepolicy"
-            python3 "$GITHUB_WORKSPACE/.github/compat/backport_selinux.py"
+            python3 "$GITHUB_WORKSPACE/.github/compat/backport_331_rules.py"
             cp "$GITHUB_WORKSPACE/.github/compat/sepolicy_419.c" \
               drivers/kernelsu/selinux/sepolicy.c
             cp "$GITHUB_WORKSPACE/.github/compat/selinux_hide_stub.c" \
