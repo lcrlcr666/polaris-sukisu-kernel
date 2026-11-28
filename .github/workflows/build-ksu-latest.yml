@@ -270,6 +270,9 @@ jobs:
                 comment_call "$f"
               done
               ;;
+            all)
+              sed -i -E 's@^([[:space:]]*)(ksu_[a-z0-9_]+_init)\(\);@\1/* bisect:\2 disabled */@' "$INITC"
+              ;;
             g3_runtime)
               for f in ksu_feature_init ksu_sulog_init ksu_adb_root_init \
                        ksu_shell_su_adb_only_init ksu_supercalls_init \
