@@ -245,10 +245,12 @@ SEPOLICY_H_NEW = ("#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)\n"
 HEADER_EDITS = [
     ("drivers/kernelsu/include/ksu.h",
      "extern struct selinux_policy *backup_sepolicy;\n",
+     "#include <linux/version.h>\n"
      "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)\n"
      "extern struct selinux_policy *backup_sepolicy;\n#endif\n"),
     ("drivers/kernelsu/selinux/sepolicy.h",
      SEPOLICY_H_OLD,
+     "#include <linux/version.h>\n"
      "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)\n"
      "struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol);\n"
      "\nvoid ksu_destroy_sepolicy(struct selinux_policy *orig);\n#endif\n"),
