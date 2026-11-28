@@ -249,6 +249,11 @@ jobs:
           fi
           tail -4 drivers/kernelsu/Makefile
 
+          # core_hook.c targets 5.x helpers that 4.19 lacks: get_cred_rcu()
+          # (refcounted get_cred for RCU walks) and path_umount() (GKI-era).
+          # Both are undefined references at vmlinux link time otherwise.
+          python3 "$GITHUB_WORKSPACE/.github/compat/backport_105_hooks.py"
+
       - name: Configure kernel
         run: |
           set -e
