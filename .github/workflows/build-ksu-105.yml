@@ -11,10 +11,15 @@ name: build-polaris-ksu-105
 #     builds with a single init group disabled booted, so it is the prime
 #     suspect. Nothing in the v1.0.x line contains that file.
 #   * v1.0.x is still kprobe-only: hooks are kprobes on prctl/renameat.
-#   * The one blocker for v1.0.x on 4.19 is SELinux: its rules.c reads
-#     rcu_dereference(selinux_state.policy), but struct selinux_policy does not
-#     exist before 5.0 -- the policydb lives at selinux_state.ss->policydb.
-#     backport_105_selinux.py rewrites exactly that function.
+#   * The one blocker for v1.0.x on 4.19 is SELinux. v1.0.x rewrote the policy
+#     layer against the 5.7+ policydb (filename_trans_key,
+#     compat_filename_trans_count, type_val_to_struct as a plain array), and
+#     pre-5.0 kernels keep their types in flex_array/ebitmap containers, so
+#     that code cannot be shimmed -- it has to be replaced. v0.9.5 is the last
+#     tag whose policy layer targets those containers, and its selinux.h /
+#     sepolicy.h are byte-identical to v1.0.5's, so the two agree on the
+#     interface. This build therefore grafts v0.9.5's selinux/ implementation
+#     onto v1.0.5 and keeps every non-SELinux v1.0.5 improvement.
 #   * v0.9.5 (the previous build) needs no such patch because its rules.c still
 #     carries the 4.19 tier, but it is two release series older.
 #
@@ -196,15 +201,42 @@ jobs:
           fi
           clang --version | head -2 || true
 
-      - name: Adapt KernelSU v1.0.x SELinux layer to 4.19
+      - name: Graft the 4.19-compatible SELinux layer onto KernelSU v1.0.5
         run: |
           set -e
           # Each step starts at the workspace root; the kernel tree is ./kernel.
           cd kernel
           test -f drivers/kernelsu/selinux/rules.c || {
             echo "::error::drivers/kernelsu/selinux/rules.c not found after integration"; exit 1; }
-          python3 "$GITHUB_WORKSPACE/.github/compat/backport_105_selinux.py"
-          grep -n -A 8 'static struct policydb \*get_policydb' drivers/kernelsu/selinux/rules.c
+
+          # v1.0.x rewrote the SELinux policy layer against the 5.7+ policydb
+          # (filename_trans_key, compat_filename_trans_count, type_val_to_struct
+          # as a plain array). That code cannot be shimmed onto 4.19, which
+          # still uses flex_array/ebitmap containers. v0.9.5 is the last tag
+          # whose policy layer targets those, and its selinux.h/sepolicy.h are
+          # byte-identical to v1.0.5's, so the two trees agree on the interface:
+          # same eight exported functions, same handle_sepolicy signature. Only
+          # the implementation files get swapped; every non-SELinux v1.0.5
+          # improvement (core_hook, sucompat, ksud, apk_sign, allowlist,
+          # throne_tracker) stays.
+          KSU095=https://raw.githubusercontent.com/tiann/KernelSU/v0.9.5/kernel/selinux
+          for f in selinux.c selinux.h sepolicy.c sepolicy.h rules.c; do
+            curl -fsSL -o "drivers/kernelsu/selinux/$f" "$KSU095/$f" || {
+              echo "::error::failed to fetch v0.9.5 selinux/$f"; exit 1; }
+          done
+          echo "--- grafted v0.9.5 SELinux layer ---"
+          grep -c '' drivers/kernelsu/selinux/rules.c drivers/kernelsu/selinux/sepolicy.c
+
+          # v0.9.5's rules.c selects its 4.19-5.9 tier (selinux_state.ss->
+          # policydb) through this macro; without it the file falls through to
+          # the pre-4.19 global policydb that this kernel no longer has.
+          grep -qs 'struct selinux_state' security/selinux/include/security.h || {
+            echo "::error::kernel has no struct selinux_state; 4.19 tier unknown"; exit 1; }
+          if grep -qs 'struct selinux_policy' security/selinux/include/security.h; then
+            echo "::error::kernel has struct selinux_policy; expected pre-5.0 layout"; exit 1
+          fi
+          echo 'ccflags-y += -DKSU_COMPAT_HAS_SELINUX_STATE' >> drivers/kernelsu/Makefile
+          tail -3 drivers/kernelsu/Makefile
 
       - name: Configure kernel
         run: |
