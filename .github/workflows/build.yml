@@ -27,6 +27,10 @@ on:
         description: "Boot bisect: disable one KSU init group (none/g1_selinux/g2_syscall/g3_runtime)"
         required: false
         default: "none"
+      ramoops_test:
+        description: Append ramoops+memmap params to CONFIG_CMDLINE for crash-log harvesting
+        required: false
+        default: "false"
       make_defconfig:
         description: Base defconfig
         required: false
@@ -321,6 +325,15 @@ jobs:
             echo "using assets/polaris-stock.config as base"
             mkdir -p out
             cp ../assets/polaris-stock.config out/.config
+            if [ "${{ inputs.ramoops_test }}" = "true" ]; then
+              # Reserve 4MB just below the RAM top (0x1fd4a0000) and point the
+              # built-in ramoops driver at it, so a crashed kernel's console
+              # log survives the warm reset and can be harvested from a
+              # bootable kernel that shares the same cmdline.
+              sed -i 's|^CONFIG_CMDLINE="\(.*\)"$|CONFIG_CMDLINE="\1 memmap=4M\$0x1fd000000 ramoops.mem_address=0x1fd000000 ramoops.mem_size=0x400000 ramoops.record_size=0x40000 ramoops.dump_oops=1"|' out/.config
+              echo "ramoops cmdline appended:"
+              grep '^CONFIG_CMDLINE=' out/.config
+            fi
 
             # Only the SukiSU delta is layered on top.
             printf '%s\n' \
