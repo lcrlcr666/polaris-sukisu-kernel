@@ -23,6 +23,10 @@ on:
         description: Integrate SukiSU-Ultra (false = plain kernel for boot isolation)
         required: false
         default: "true"
+      ksu_bisect:
+        description: "Boot bisect: disable one KSU init group (none/g1_selinux/g2_syscall/g3_runtime)"
+        required: false
+        default: "none"
       make_defconfig:
         description: Base defconfig
         required: false
@@ -244,6 +248,40 @@ jobs:
 
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
             sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          # --- boot-failure bisection: neuter one KSU init group ---
+          BISECT="${{ inputs.ksu_bisect }}"
+          INITC=drivers/kernelsu/core/init.c
+          comment_call() {
+            sed -i -E "s/^([[:space:]]*)$1\(\);/\1\/* bisect:$1 disabled *\//" "$INITC"
+          }
+          case "$BISECT" in
+            g1_selinux)
+              sed -i -E 's/^([[:space:]]*)ret = ksu_selinux_inode_init\(\);/\1ret = 0; \/* bisect *\//' "$INITC"
+              for f in ksu_lsm_hook_init ksu_selinux_hide_init ksu_avc_spoof_init ksu_avc_spoof_late_init; do
+                comment_call "$f"
+              done
+              ;;
+            g2_syscall)
+              for f in ksu_syscall_hook_init ksu_syscall_hook_manager_init; do
+                comment_call "$f"
+              done
+              ;;
+            g3_runtime)
+              for f in ksu_feature_init ksu_sulog_init ksu_adb_root_init \
+                       ksu_shell_su_adb_only_init ksu_supercalls_init \
+                       ksu_app_profile_init ksu_extension_init \
+                       ksu_extension_register_all ksu_allowlist_init \
+                       ksu_throne_tracker_init ksu_ksud_init ksu_preinit_init \
+                       ksu_file_wrapper_init; do
+                comment_call "$f"
+              done
+              ;;
+          esac
+          if [ "$BISECT" != "none" ]; then
+            echo "--- bisected init.c (disabled calls) ---"
+            grep -n 'bisect' "$INITC" || true
+          fi
 
           echo "--- drivers/Makefile tail ---"
           tail -3 drivers/Makefile
